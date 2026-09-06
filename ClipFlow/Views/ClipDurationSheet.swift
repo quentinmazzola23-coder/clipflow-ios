@@ -121,9 +121,11 @@ struct ClipDurationSheet: View {
         .task {
             if let project = passage.project,
                let plan = await ClipDurationEditor.rhythmicPlan(for: project, map: map),
-               let index = project.orderedPassages.firstIndex(where: { $0.persistentModelID == passage.persistentModelID }),
-               let placement = plan.placements.first(where: { $0.clipID == index }) {
-                resolvedMusicStart = plan.musicStart.seconds + placement.timelineStart.seconds
+               let index = project.orderedPassages.firstIndex(where: { $0.persistentModelID == passage.persistentModelID }) {
+                // A skipped clip still has an insertion point: the end of
+                // preceding placed clips. It must remain possible to shorten
+                // an eight-beat clip to one beat so it fits again.
+                resolvedMusicStart = MontagePlanner.musicEntry(forClipID: index, in: plan).seconds
             } else { resolvedMusicStart = musicStart }
             loadingRhythm = false
         }

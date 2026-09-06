@@ -26,6 +26,7 @@ struct MontageClipPreview: View {
     @State private var player: AVPlayer?
     @State private var loopObserver: NSObjectProtocol?
     @State private var unavailable = false
+    @State private var unavailableMessage = "Ni plage cachée ni copie source sur cet appareil."
     @State private var showDuration = false
     @State private var durationRevision = 0
 
@@ -39,9 +40,7 @@ struct MontageClipPreview: View {
                     ContentUnavailableView(
                         "Clip illisible",
                         systemImage: "exclamationmark.triangle",
-                        description: Text("Ni plage cachée ni copie source sur cet appareil. "
-                                          + "C'est un défaut de disponibilité du média, "
-                                          + "pas une erreur de manipulation.")
+                        description: Text(unavailableMessage)
                     )
                 } else {
                     ProgressView()
@@ -93,10 +92,23 @@ struct MontageClipPreview: View {
         loopObserver = nil
         player = nil
         unavailable = false
-        guard let source = MediaAvailabilityService.exportSource(for: passage) else {
+        guard var source = MediaAvailabilityService.exportSource(for: passage) else {
+            unavailableMessage = "Ni plage cachée ni copie source sur cet appareil."
             unavailable = true
             return
         }
+        if case .beats = passage.durationChoice {
+            guard let project = passage.project,
+                  let plan = await ClipDurationEditor.rhythmicPlan(for: project, map: beatMap),
+                  let index = project.orderedPassages.firstIndex(where: { $0.persistentModelID == passage.persistentModelID }),
+                  let placement = plan.placements.first(where: { $0.clipID == index }) else {
+                unavailableMessage = "Ce clip ne couvre pas sa durée musicale actuelle. Ouvrez Durée pour le raccourcir ou réimportez le rush original."
+                unavailable = true
+                return
+            }
+            source.rangeInFile.duration = placement.sourceRange.duration
+        }
+        guard !Task.isCancelled else { return }
         let rate = Float(passage.speedNumerator) / Float(max(1, passage.speedDenominator))
         let asset = AVURLAsset(url: source.url)
         let item = AVPlayerItem(asset: asset)

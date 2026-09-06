@@ -59,6 +59,15 @@ struct MontagePlan: Sendable, Equatable {
 
 enum MontagePlanner {
 
+    static func musicEntry(forClipID clipID: Int, in plan: MontagePlan) -> CMTime {
+        if let placement = plan.placements.first(where: { $0.clipID == clipID }) {
+            return CMTimeAdd(plan.musicStart, placement.timelineStart)
+        }
+        let previous = plan.placements.last(where: { $0.clipID < clipID })
+        let relativeEnd = previous.map { CMTimeAdd($0.timelineStart, $0.timelineDuration) } ?? .zero
+        return CMTimeAdd(plan.musicStart, relativeEnd)
+    }
+
     /// Variable lengths share a single boundary between adjacent clips. The
     /// original path remains unchanged for projects without individual choices.
     static func plan(map: BeatMap, density: CutDensity,

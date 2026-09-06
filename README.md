@@ -19,6 +19,29 @@ Le moteur VideoToolbox (`VTFrameRateConversionConfiguration`) est **validé sur
 appareil réel** : flux optique qualité maximale, exports vérifiés image par image.
 La section « Vérification API » ci-dessous est conservée à titre historique.
 
+## Durée individuelle d'un clip
+
+Dans **Montage → Clips**, toucher un clip puis **Durée**. En **Relecture**,
+glisser la ligne vers la droite pour ouvrir le même réglage.
+
+- **Secondes** : choisir une durée finale précise, indépendante du rythme global.
+- **Temps** : choisir ½, 1, 2, 3, 4 temps ou une valeur plus longue dans la liste.
+  La durée suit la grille de la musique et la position du clip dans le montage.
+- **Automatique** : reprendre le rythme global pour le montage.
+
+Les choix sont conservés avec chaque clip. Une vidéo trop courte est signalée ;
+si son original est encore disponible, l'allongement prépare une nouvelle plage
+avant de remplacer l'ancienne. Les durées des exports restent arrondies aux
+images de sortie disponibles.
+
+## Vérification des exports
+
+La publication d'une IPA dépend des tests iOS, des tests de calcul et des tests
+sur les fichiers réellement encodés. Le banc d'essai vérifie les recadrages,
+les quatre orientations, les couleurs SDR et HLG, les durées et les nombres
+d'images. Une erreur de recadrage est remontée à l'utilisateur et ne produit
+plus un faux succès avec le fichier au format d'origine.
+
 ## Structure
 
 ```

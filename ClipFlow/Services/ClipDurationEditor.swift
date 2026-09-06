@@ -17,13 +17,16 @@ enum ClipDurationEditor {
     static func rhythmicPlan(for project: ClipProject, map suppliedMap: BeatMap? = nil) async -> MontagePlan? {
         let cachedMap = project.musicFilename.flatMap { MusicStore.cachedBeatMap(musicFilename: $0) }
         guard let map = suppliedMap ?? cachedMap else { return nil }
-        let start = project.montageStartCentiseconds.map { Double($0) / 100 } ?? map.suggestedWindowStart
+        let restored = project.montageStartCentiseconds.map { Double($0) / 100 } ?? map.suggestedWindowStart
+        let start = map.nearestBeat(to: restored)
         let density = CutDensity(rawValue: project.montageDensityRaw) ?? .standard
         var candidates: [MontageClipCandidate] = []
         for (index, passage) in project.orderedPassages.enumerated() {
             guard !Task.isCancelled, passage.status != .rejete,
-                  let source = MediaAvailabilityService.exportSource(for: passage),
-                  let tracks = try? await AVURLAsset(url: source.url).loadTracks(withMediaType: .video),
+                  let source = MediaAvailabilityService.exportSource(for: passage) else { continue }
+            let asset = AVURLAsset(url: source.url)
+            defer { withExtendedLifetime(asset) {} }
+            guard let tracks = try? await asset.loadTracks(withMediaType: .video),
                   let track = tracks.first, let range = try? await track.load(.timeRange) else { continue }
             candidates.append(MontageClipCandidate(id: index,
                 startInFile: CMTimeMaximum(source.rangeInFile.start, range.start), fileDuration: range.end,
@@ -35,11 +38,17 @@ enum ClipDurationEditor {
 
     static func resolvedDuration(_ choice: ClipDurationChoice, passage: Passage,
                                  map: BeatMap?, musicStart: Double?) -> ExactDuration? {
+        guard let time = resolvedTime(choice, passage: passage, map: map, musicStart: musicStart) else { return nil }
+        return TimeMath.finalDuration(source: time, speed: .real)
+    }
+
+    private static func resolvedTime(_ choice: ClipDurationChoice, passage: Passage,
+                                     map: BeatMap?, musicStart: Double?) -> CMTime? {
         switch choice {
-        case .automatic: return ExactDuration(centiseconds: passage.finalDurationCentiseconds)
+        case .automatic: return ExactDuration(centiseconds: passage.finalDurationCentiseconds).cmTime
         case .exact(let value):
             guard (10...360_000).contains(value) else { return nil }
-            return ExactDuration(centiseconds: value)
+            return ExactDuration(centiseconds: value).cmTime
         case .beats(let units):
             guard units > 0, let map,
                   let first = map.beatTimes.firstIndex(where: {
@@ -48,8 +57,8 @@ enum ClipDurationEditor {
             let start = musicStart ?? map.beatTimes[first]
             let position = map.beatPosition(at: start) ?? Double(first)
             guard let end = map.time(atBeatPosition: position + Double(units) / 2) else { return nil }
-            return TimeMath.finalDuration(source: CMTime(seconds: end - start, preferredTimescale: 600),
-                                          speed: .real)
+            return CMTimeSubtract(CMTime(seconds: end, preferredTimescale: 600),
+                                  CMTime(seconds: start, preferredTimescale: 600))
         }
     }
 
@@ -60,7 +69,12 @@ enum ClipDurationEditor {
             throw EditError(message: "Choisissez une durée valide. Pour les temps, choisissez d’abord une musique et attendez son analyse.")
         }
         let speed = RationalSpeed(numerator: passage.speedNumerator, denominator: passage.speedDenominator)
-        let required = TimeMath.sourceDuration(final: final, speed: speed)
+        let musicalTime = resolvedTime(choice, passage: passage, map: map, musicStart: musicStart) ?? final.cmTime
+        let preciseSource = CMTimeMultiplyByRatio(musicalTime, multiplier: Int32(speed.numerator),
+                                                  divisor: Int32(speed.denominator))
+        // The cache must cover both the rational musical boundary and the
+        // rounded individual-export duration, whichever needs more video.
+        let required = CMTimeMaximum(TimeMath.sourceDuration(final: final, speed: speed), preciseSource)
         var replacement: (filename: String, offset: CMTime)?
         let existing = MediaAvailabilityService.exportSource(for: passage)
         let existingCovers = await covers(existing?.url, start: existing?.rangeInFile.start, duration: required)
@@ -74,7 +88,13 @@ enum ClipDurationEditor {
             }
             let filename = "range-\(UUID().uuidString).mov"
             let destination = StorageManager.url(forCachedRangeRelativePath: filename)
-            let end = CMTimeAdd(passage.start, required)
+            let sourceAsset = AVURLAsset(url: source)
+            defer { withExtendedLifetime(sourceAsset) {} }
+            let tracks = try await sourceAsset.loadTracks(withMediaType: .video)
+            guard let track = tracks.first else { throw EditError(message: "La source ne contient pas de vidéo.") }
+            let trackRange = try await track.load(.timeRange)
+            let end = CMTimeMinimum(trackRange.end,
+                CMTimeAdd(CMTimeAdd(passage.start, required), CMTime(value: 1, timescale: 5)))
             guard let offset = await ProjectEditorView.remuxRange(source: source, destination: destination,
                                                                   start: passage.start, end: end),
                   await covers(destination, start: CMTimeSubtract(passage.start, offset), duration: required) else {
@@ -133,8 +153,10 @@ enum ClipDurationEditor {
     }
 
     private static func covers(_ url: URL?, start: CMTime?, duration: CMTime) async -> Bool {
-        guard let url, let start,
-              let tracks = try? await AVURLAsset(url: url).loadTracks(withMediaType: .video),
+        guard let url, let start else { return false }
+        let asset = AVURLAsset(url: url)
+        defer { withExtendedLifetime(asset) {} }
+        guard let tracks = try? await asset.loadTracks(withMediaType: .video),
               let track = tracks.first, let range = try? await track.load(.timeRange) else { return false }
         return CMTimeCompare(start, range.start) >= 0
             && CMTimeCompare(CMTimeAdd(start, duration), range.end) <= 0

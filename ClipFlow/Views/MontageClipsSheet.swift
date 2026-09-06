@@ -285,7 +285,7 @@ private struct MontageClipRow: View {
         let seconds = Double(passage.finalDurationCentiseconds) / 100
         let duration = String(format: "%.2f s", seconds)
         if passage.durationChoice == .automatic { return duration }
-        if case .beats = passage.durationChoice { return "\(passage.durationChoice.label) · \(duration)" }
+        if case .beats = passage.durationChoice { return passage.durationChoice.label }
         return "\(duration) · personnalisée"
     }
 }

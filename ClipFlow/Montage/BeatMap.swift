@@ -31,7 +31,8 @@ enum ClipDurationChoice: Equatable, Sendable {
         case .automatic: return "Rythme du montage"
         case .exact(let value): return ExactDuration(centiseconds: value).label
         case .beats(let units):
-            return units == 1 ? "½ temps" : "\(units / 2) temps"
+            if units == 1 { return "½ temps" }
+            return units % 2 == 0 ? "\(units / 2) temps" : "\(units / 2)½ temps"
         }
     }
 }
@@ -114,6 +115,10 @@ struct BeatSlot: Equatable, Sendable {
 }
 
 extension BeatMap {
+
+    func nearestBeat(to time: Double) -> Double {
+        beatTimes.min(by: { abs($0 - time) < abs($1 - time) }) ?? time
+    }
 
     /// Interpolates fractional beats on the detected grid, preserving tempo
     /// changes. Exact seconds can leave a fractional phase; subsequent musical
