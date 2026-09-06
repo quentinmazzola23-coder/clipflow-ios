@@ -22,8 +22,19 @@ enum ClipDurationEditor {
         let density = CutDensity(rawValue: project.montageDensityRaw) ?? .standard
         var candidates: [MontageClipCandidate] = []
         for (index, passage) in project.orderedPassages.enumerated() {
-            guard !Task.isCancelled, passage.status != .rejete,
-                  let source = MediaAvailabilityService.exportSource(for: passage) else { continue }
+            guard !Task.isCancelled, passage.status != .rejete else { continue }
+            var selectedSource = MediaAvailabilityService.exportSource(for: passage)
+            // Match the montage's default cache selection. Explicit durations
+            // always use the full-quality unsmoothed range so a short smoothing
+            // cache cannot truncate a newly lengthened clip.
+            if passage.durationChoice == .automatic, let path = passage.smoothedRangeRelativePath {
+                let smoothed = StorageManager.url(forCachedRangeRelativePath: path)
+                if FileManager.default.fileExists(atPath: smoothed.path) {
+                    selectedSource = MediaAvailabilityService.ExportSource(url: smoothed,
+                        rangeInFile: CMTimeRange(start: .zero, duration: passage.sourceDuration))
+                }
+            }
+            guard let source = selectedSource else { continue }
             let asset = AVURLAsset(url: source.url)
             defer { withExtendedLifetime(asset) {} }
             guard let tracks = try? await asset.loadTracks(withMediaType: .video),

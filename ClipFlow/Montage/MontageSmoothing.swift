@@ -206,7 +206,7 @@ enum MontageSmoothing {
     /// Oublie la version lissée d'un passage, fichier compris.
     ///
     /// À APPELER PARTOUT OÙ LA PLAGE CACHÉE CHANGE : le fichier lissé en est
-    /// une copie à 60 i/s et partage sa base de temps. Survivre à un
+    /// une copie de sa fenêtre à 60 i/s, rebasée à zéro. Survivre à un
     /// recadrage de la sélection en ferait un contenu faux, pas seulement
     /// périmé — et il est indiscernable d'une plage cachée valide.
     static func discard(_ passage: Passage) {

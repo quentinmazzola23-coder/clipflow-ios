@@ -14,7 +14,7 @@ struct UpscalerIntegrityTests {
                 userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    private func makeSource(color: VideoColorMetadata) async throws -> URL {
+    private func makeSource(color: VideoColorMetadata, frameCount: Int = 12) async throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("upscale-source-\(UUID().uuidString).mov")
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
@@ -47,7 +47,7 @@ struct UpscalerIntegrityTests {
         guard writer.startWriting() else { throw writer.error ?? failure("Fixture writer failed") }
         writer.startSession(atSourceTime: .zero)
         let pool = try #require(adaptor.pixelBufferPool)
-        for frame in 0..<12 {
+        for frame in 0..<frameCount {
             while !input.isReadyForMoreMediaData {
                 try Task.checkCancellation()
                 guard writer.status == .writing else { throw writer.error ?? failure("Fixture writer stopped") }
@@ -83,7 +83,7 @@ struct UpscalerIntegrityTests {
             }
         }
         input.markAsFinished()
-        writer.endSession(atSourceTime: CMTime(value: 12, timescale: 30))
+        writer.endSession(atSourceTime: CMTime(value: Int64(frameCount), timescale: 30))
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? failure("Fixture unfinished") }
         finished = true
@@ -167,5 +167,159 @@ struct UpscalerIntegrityTests {
             Issue.record("Cancelled upscale returned successfully")
         } catch is CancellationError { }
         #expect(!FileManager.default.fileExists(atPath: expectedOutput.path))
+    }
+
+    private func makeMusic(at url: URL, duration: Double) throws {
+        let rate = 48_000.0
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
+        let length = AVAudioFrameCount(rate * duration)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: length))
+        buffer.frameLength = length
+        let channel = try #require(buffer.floatChannelData?.pointee)
+        for frame in 0..<Int(length) {
+            channel[frame] = Float(0.2 * sin(2 * .pi * 440 * Double(frame) / rate))
+        }
+        // AAC is the actual soundtrack format normally passed to the second
+        // export pass. Close the file before opening it through AVFoundation.
+        let file = try AVAudioFile(forWriting: url, settings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: rate,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 128_000,
+        ], commonFormat: .pcmFormatFloat32, interleaved: false)
+        try file.write(from: buffer)
+    }
+
+    private struct AudioMeasurement {
+        var duration: Double
+        var sampleCount: Int
+        var rms: Double
+    }
+
+    private final class CancellationHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: Task<URL, Error>?
+        private var requested = false
+
+        func install(_ task: Task<URL, Error>) {
+            lock.lock()
+            self.task = task
+            let shouldCancel = requested
+            lock.unlock()
+            if shouldCancel { task.cancel() }
+        }
+
+        func cancel() {
+            lock.lock()
+            requested = true
+            let pending = task
+            lock.unlock()
+            pending?.cancel()
+        }
+    }
+
+    private func measureAudio(_ url: URL) async throws -> AudioMeasurement {
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        #expect(tracks.count == 1, "The exported soundtrack must still exist")
+        let track = try #require(tracks.first)
+        let range = try await track.load(.timeRange)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? failure("Cannot read soundtrack") }
+        var sampleCount = 0
+        var scalarCount = 0
+        var sumOfSquares = 0.0
+        while let sample = output.copyNextSampleBuffer() {
+            sampleCount += CMSampleBufferGetNumSamples(sample)
+            let block = try #require(CMSampleBufferGetDataBuffer(sample))
+            let byteCount = CMBlockBufferGetDataLength(block)
+            guard byteCount > 0 else { continue }
+            var values = [Float](repeating: 0, count: byteCount / MemoryLayout<Float>.size)
+            let status = values.withUnsafeMutableBytes { bytes in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: byteCount,
+                                           destination: bytes.baseAddress!)
+            }
+            #expect(status == noErr)
+            scalarCount += values.count
+            for value in values { sumOfSquares += Double(value) * Double(value) }
+        }
+        guard reader.status == .completed else {
+            throw reader.error ?? failure("Incomplete soundtrack decode")
+        }
+        return AudioMeasurement(duration: range.duration.seconds, sampleCount: sampleCount,
+                                rms: sqrt(sumOfSquares / Double(max(1, scalarCount))))
+    }
+
+    @Test("Concurrent audio/video export completes or cancels without deadlock",
+          .timeLimit(.minutes(3)), arguments: [false, true])
+    func upscalePreservesAudioTrackAndSamples(cancelDuringVideo: Bool) async throws {
+        let duration = CMTime(value: 10, timescale: 1)
+        let video = try await makeSource(color: .rec709, frameCount: 300)
+        let music = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upscale-music-\(UUID().uuidString).m4a")
+        let source = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upscale-with-audio-\(UUID().uuidString).mov")
+        defer {
+            for url in [video, music, source] { try? FileManager.default.removeItem(at: url) }
+        }
+        try makeMusic(at: music, duration: duration.seconds)
+        let videoAsset = AVURLAsset(url: video)
+        let musicAsset = AVURLAsset(url: music)
+        let videoTrack = try #require(try await videoAsset.loadTracks(withMediaType: .video).first)
+        let audioTrack = try #require(try await musicAsset.loadTracks(withMediaType: .audio).first)
+        let composition = AVMutableComposition()
+        let composedVideo = try #require(composition.addMutableTrack(
+            withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+        let composedAudio = try #require(composition.addMutableTrack(
+            withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        try composedVideo.insertTimeRange(CMTimeRange(start: .zero, duration: duration),
+                                          of: videoTrack, at: .zero)
+        try composedAudio.insertTimeRange(CMTimeRange(start: .zero, duration: duration),
+                                          of: audioTrack, at: .zero)
+        let exporter = try #require(AVAssetExportSession(asset: composition,
+                                                        presetName: AVAssetExportPresetPassthrough))
+        try await exporter.export(to: source, as: .mov)
+        let before = try await measureAudio(source)
+        #expect(before.sampleCount >= 478_000, "The fixture must contain ten seconds of music")
+        #expect(before.rms > 0.1, "The fixture must contain audible samples")
+
+        let cancellation = CancellationHandle()
+        let worker = Task {
+            try await MontageUpscaler.upscale(source: source,
+                to: CGSize(width: 640, height: 360), overlays: [], frameRate: 30) { progress in
+                    if cancelDuringVideo && progress >= 0.1 { cancellation.cancel() }
+                }
+        }
+        cancellation.install(worker)
+        let output: URL
+        do {
+            output = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+        } catch is CancellationError {
+            #expect(cancelDuringVideo)
+            let partial = source.deletingLastPathComponent()
+                .appendingPathComponent("up-" + source.lastPathComponent)
+            #expect(!FileManager.default.fileExists(atPath: partial.path),
+                    "Cancellation left a partially written export")
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: output) }
+        #expect(!cancelDuringVideo, "An in-flight cancellation was ignored")
+        let after = try await measureAudio(output)
+        #expect(abs(after.duration - before.duration) < 1.0 / 48_000)
+        #expect(after.sampleCount == before.sampleCount, "The second pass dropped or added audio samples")
+        #expect(abs(after.rms - before.rms) < 0.00001, "The copied soundtrack changed or became silent")
+        let verified = try await VideoRenderPipeline.verify(outputURL: output)
+        #expect(verified.frameCount == 300, "The audio phase must not truncate the video phase")
     }
 }

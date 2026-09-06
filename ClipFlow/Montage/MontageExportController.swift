@@ -30,6 +30,7 @@
 import Foundation
 import SwiftUI
 import SwiftData
+import AVFoundation
 
 @Observable
 @MainActor
@@ -105,24 +106,42 @@ final class MontageExportController {
                 //
                 // Elle précède la composition parce qu'elle CHANGE les fichiers
                 // sources : le montage insère la version 60 i/s à la place de la
-                // plage cachée. Sa base de temps est identique — même début,
-                // même durée, seule la cadence monte — donc les points d'entrée
-                // du plan restent valables tels quels.
+                // plage cachée. Le rendu de la fenêtre repart à zéro : les
+                // points d'entrée doivent être rebasés avec l'URL, puis bornés
+                // par la durée vidéo réellement produite.
                 //
                 // Un clip qui n'a pas pu être lissé garde simplement sa plage
                 // d'origine : l'export continue.
                 var sources = sources
+                var plan = plan
                 if !smoothing.isEmpty {
                     let produced = await MontageSmoothing.prepare(smoothing) { value in
                         Task { @MainActor in self?.progress = value * Self.smoothingShare }
                     }
+                    var accepted: [Int: String] = [:]
                     for (clipID, filename) in produced {
-                        sources[clipID] = StorageManager.url(
-                            forCachedRangeRelativePath: filename)
+                        let url = StorageManager.url(forCachedRangeRelativePath: filename)
+                        let asset = AVURLAsset(url: url)
+                        defer { withExtendedLifetime(asset) {} }
+                        guard let request = smoothing.first(where: { $0.clipID == clipID }),
+                              let tracks = try? await asset.loadTracks(withMediaType: .video),
+                              let track = tracks.first,
+                              let videoRange = try? await track.load(.timeRange),
+                              let rebased = MontagePlanner.rebasingSource(in: plan, clipID: clipID,
+                                  originalWindow: request.sourceRange,
+                                  replacementVideoRange: videoRange) else {
+                            // A failed/short cache must never replace a source
+                            // that still covers the requested clip.
+                            try? FileManager.default.removeItem(at: url)
+                            continue
+                        }
+                        plan = rebased
+                        sources[clipID] = url
+                        accepted[clipID] = filename
                     }
                     // Mémorisation APRÈS coup, sur l'acteur principal : rendu
                     // une fois, réutilisé à tous les exports suivants.
-                    if !produced.isEmpty { onSmoothed?(produced) }
+                    if !accepted.isEmpty { onSmoothed?(accepted) }
                 }
 
                 // DEUX PASSES ou une seule ?

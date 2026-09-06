@@ -3,6 +3,51 @@ import CoreMedia
 @testable import ClipFlowPipeline
 
 struct ClipDurationTests {
+    @Test func smoothingWindowAtPointTwoRebasesFourSecondClipToZero() throws {
+        let sourceStart = CMTime(value: 1, timescale: 5)
+        let duration = CMTime(value: 4, timescale: 1)
+        let originalRange = CMTimeRange(start: sourceStart, duration: duration)
+        let plan = MontagePlan(placements: [MontagePlacement(clipID: 8, slotIndex: 3,
+            sourceRange: originalRange, timelineStart: CMTime(value: 12, timescale: 1),
+            timelineDuration: duration, section: .drop)], skippedClipIDs: [],
+            totalDuration: CMTime(value: 16, timescale: 1), musicStart: CMTime(value: 20, timescale: 1))
+        let rebased = try #require(MontagePlanner.rebasingSource(in: plan, clipID: 8,
+            originalWindow: originalRange, replacementVideoRange: CMTimeRange(start: .zero, duration: duration)))
+        #expect(rebased.placements[0].sourceRange.start == .zero)
+        #expect(rebased.placements[0].sourceRange.end.seconds == 4)
+        #expect(rebased.placements[0].timelineStart == plan.placements[0].timelineStart)
+        #expect(rebased.totalDuration == plan.totalDuration)
+        #expect(rebased.musicStart == plan.musicStart)
+        #expect(plan.placements[0].sourceRange.start == sourceStart)
+    }
+
+    @Test func smoothingRejectsShorterExistingCacheWithoutChangingOriginalPlan() {
+        let source = CMTimeRange(start: CMTime(value: 1, timescale: 5), duration: CMTime(value: 4, timescale: 1))
+        let plan = MontagePlan(placements: [MontagePlacement(clipID: 0, slotIndex: 0,
+            sourceRange: source, timelineStart: .zero, timelineDuration: source.duration, section: .drop)],
+            skippedClipIDs: [], totalDuration: source.duration, musicStart: .zero)
+        let shorter = CMTimeRange(start: .zero, duration: CMTime(value: 239, timescale: 60))
+        #expect(MontagePlanner.rebasingSource(in: plan, clipID: 0,
+            originalWindow: source, replacementVideoRange: shorter) == nil)
+        #expect(plan.placements[0].sourceRange == source)
+    }
+
+    @Test func smoothingRebasesSubrangeAndLeavesOtherClipUntouched() throws {
+        let original = CMTimeRange(start: CMTime(value: 2, timescale: 1), duration: CMTime(value: 4, timescale: 1))
+        let selected = CMTimeRange(start: CMTime(value: 3, timescale: 1), duration: CMTime(value: 2, timescale: 1))
+        let first = MontagePlacement(clipID: 1, slotIndex: 0, sourceRange: selected,
+            timelineStart: .zero, timelineDuration: selected.duration, section: .drop)
+        let second = MontagePlacement(clipID: 2, slotIndex: 1, sourceRange: selected,
+            timelineStart: selected.duration, timelineDuration: selected.duration, section: .verse)
+        let plan = MontagePlan(placements: [first, second], skippedClipIDs: [],
+                               totalDuration: CMTime(value: 4, timescale: 1), musicStart: .zero)
+        let replacement = CMTimeRange(start: CMTime(value: 1, timescale: 10), duration: original.duration)
+        let rebased = try #require(MontagePlanner.rebasingSource(in: plan, clipID: 1,
+            originalWindow: original, replacementVideoRange: replacement))
+        #expect(rebased.placements[0].sourceRange.start.seconds == 1.1)
+        #expect(rebased.placements[0].sourceRange.duration == selected.duration)
+        #expect(rebased.placements[1] == second)
+    }
     @Test func persistedWindowRoundingDoesNotSkipIntendedBeat() {
         let music = map([0, 0.3366666667, 0.8366666667, 1.6366666667, 2.4366666667])
         let start = music.nearestBeat(to: 0.34)

@@ -196,152 +196,152 @@ enum MontageUpscaler {
         let overlayCache = OverlayImageCache(overlays: overlays, size: targetSize)
         let total = max(duration.seconds, 0.001)
 
-        // MARK: Passe vidéo
-        //
-        // TROIS PIÈGES, tous corrigés ici après relecture :
-        //
-        // 1. Le bloc de `requestMediaDataWhenReady` est rappelé plusieurs fois
-        //    par AVFoundation. Reprendre la continuation deux fois fait planter
-        //    Swift, sans rattrapage possible — d'où le verrou et le drapeau.
-        // 2. `Task.isCancelled` lu DANS ce bloc vaut toujours faux : le bloc
-        //    court sur une file GCD, hors du contexte de la tâche Swift.
-        //    L'annulation passe donc par un drapeau posé de l'extérieur.
-        // 3. `append` rend un booléen. L'ignorer laissait la boucle tourner
-        //    contre un écrivain mort et produire un fichier tronqué présenté
-        //    comme réussi.
-        let state = UpscaleState()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                let queue = DispatchQueue(label: "clipflow.upscale.video")
-                videoInput.requestMediaDataWhenReady(on: queue) {
-                    while videoInput.isReadyForMoreMediaData {
-                        if state.isCancelled {
-                            reader.cancelReading()
-                            videoInput.markAsFinished()
-                            state.finish(cont, throwing: CancellationError())
-                            return
-                        }
-                        guard let sample = videoOutput.copyNextSampleBuffer(),
-                              let buffer = CMSampleBufferGetImageBuffer(sample) else {
-                            videoInput.markAsFinished()
-                            // Fin de piste OU échec de lecture : seul le statut
-                            // du lecteur les distingue. Sans ce test, une
-                            // lecture interrompue rendait un fichier partiel
-                            // sans que rien ne le signale.
-                            if reader.status == .failed {
-                                state.finish(cont, throwing: MontageUpscalerError.readerFailed(
-                                    reader.error?.localizedDescription ?? "lecture interrompue"))
-                            } else {
-                                state.finish(cont, throwing: nil)
-                            }
-                            return
-                        }
-                        let time = CMSampleBufferGetPresentationTimeStamp(sample)
-
-                        var image = CIImage(cvPixelBuffer: buffer)
-                        // LANCZOS : le filtre d'agrandissement, et la seule
-                        // raison d'être de cette passe.
-                        let source = image.extent
-                        if source.width > 0, source.height > 0 {
-                            let scale = targetSize.height / source.height
-                            if abs(scale - 1) > 0.001,
-                               let filter = CIFilter(name: "CILanczosScaleTransform") {
-                                filter.setValue(image, forKey: kCIInputImageKey)
-                                filter.setValue(scale, forKey: kCIInputScaleKey)
-                                filter.setValue(targetSize.width / (source.width * scale),
-                                                forKey: kCIInputAspectRatioKey)
-                                if let scaled = filter.outputImage { image = scaled }
-                            }
-                        }
-                        // L'ORIGINE EST RAMENÉE À ZÉRO. `render(_:to:)` fait
-                        // correspondre l'origine de l'extent au coin du tampon :
-                        // un extent décalé d'une fraction de pixel après mise à
-                        // l'échelle décalerait toute l'image.
-                        if image.extent.origin != .zero {
-                            image = image.transformed(by: CGAffineTransform(
-                                translationX: -image.extent.origin.x,
-                                y: -image.extent.origin.y))
-                        }
-
-                        if let overlayImage = overlayCache.image(at: time.seconds) {
-                            image = overlayImage.composited(over: image)
-                        }
-
-                        guard let pool = adaptor.pixelBufferPool else {
-                            reader.cancelReading(); videoInput.markAsFinished()
-                            state.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                "réserve de tampons indisponible"))
-                            return
-                        }
-                        var out: CVPixelBuffer?
-                        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
-                        guard let outBuffer = out else {
-                            reader.cancelReading(); videoInput.markAsFinished()
-                            state.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                "tampon de sortie indisponible"))
-                            return
-                        }
-                        // ÉTIQUETTES RECOPIÉES DE LA SOURCE sur le tampon :
-                        // l'encodeur lit d'abord celles-ci, et un tampon nu le
-                        // laisse deviner. Elles disent la même chose que
-                        // l'espace du contexte et que les réglages de
-                        // l'écrivain — les trois s'accordent, sur la valeur
-                        // lue et non sur une valeur choisie.
-                        sourceColor.apply(to: outBuffer)
-                        context.render(image, to: outBuffer,
-                                       bounds: CGRect(origin: .zero, size: targetSize),
-                                       colorSpace: sourceColorSpace)
-                        guard adaptor.append(outBuffer, withPresentationTime: time) else {
-                            reader.cancelReading(); videoInput.markAsFinished()
-                            state.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                writer.error?.localizedDescription ?? "image refusée par l'écrivain"))
-                            return
-                        }
-                        onProgress(min(0.99, time.seconds / total))
-                    }
-                }
-            }
-        } onCancel: {
-            state.cancel()
-        }
-
-        // MARK: Passe audio
-        try Task.checkCancellation()
-        if let audioInput, let audioOutput, let audioReader {
-            let audioState = UpscaleState()
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    let queue = DispatchQueue(label: "clipflow.upscale.audio")
-                    audioInput.requestMediaDataWhenReady(on: queue) {
-                        while audioInput.isReadyForMoreMediaData {
-                            if audioState.isCancelled {
-                                audioReader.cancelReading()
-                                audioInput.markAsFinished()
-                                audioState.finish(cont, throwing: CancellationError())
-                                return
-                            }
-                            guard let sample = audioOutput.copyNextSampleBuffer() else {
-                                audioInput.markAsFinished()
-                                if audioReader.status == .completed {
-                                    audioState.finish(cont, throwing: nil)
-                                } else {
-                                    audioState.finish(cont, throwing: MontageUpscalerError.readerFailed(
-                                        audioReader.error?.localizedDescription ?? "lecture de la musique interrompue"))
+        // AVAssetWriter interleaves its inputs. Both consumers must run at
+        // once: waiting for all video before providing any audio can deadlock
+        // when video backpressure is waiting for the first audio packets.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                let state = UpscaleState()
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                        let queue = DispatchQueue(label: "clipflow.upscale.video")
+                        videoInput.requestMediaDataWhenReady(on: queue) {
+                            while videoInput.isReadyForMoreMediaData {
+                                if state.isCancelled {
+                                    reader.cancelReading()
+                                    state.finish(cont, throwing: CancellationError())
+                                    return
                                 }
-                                return
-                            }
-                            guard audioInput.append(sample) else {
-                                audioInput.markAsFinished()
-                                audioState.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                    writer.error?.localizedDescription ?? "écriture de la musique refusée"))
-                                return
+                                guard let sample = videoOutput.copyNextSampleBuffer() else {
+                                    // Fin de piste OU échec de lecture : seul le statut
+                                    // du lecteur les distingue. Sans ce test, une
+                                    // lecture interrompue rendait un fichier partiel
+                                    // sans que rien ne le signale.
+                                    if reader.status != .completed {
+                                        state.finish(cont, throwing: MontageUpscalerError.readerFailed(
+                                            reader.error?.localizedDescription ?? "lecture interrompue"))
+                                    } else {
+                                        state.finish(cont, throwing: nil, input: videoInput)
+                                    }
+                                    return
+                                }
+                                guard let buffer = CMSampleBufferGetImageBuffer(sample) else {
+                                    state.finish(cont, throwing: MontageUpscalerError.readerFailed(
+                                        "échantillon vidéo sans image"))
+                                    return
+                                }
+                                let time = CMSampleBufferGetPresentationTimeStamp(sample)
+
+                                var image = CIImage(cvPixelBuffer: buffer)
+                                // LANCZOS : le filtre d'agrandissement, et la seule
+                                // raison d'être de cette passe.
+                                let source = image.extent
+                                if source.width > 0, source.height > 0 {
+                                    let scale = targetSize.height / source.height
+                                    if abs(scale - 1) > 0.001,
+                                       let filter = CIFilter(name: "CILanczosScaleTransform") {
+                                        filter.setValue(image, forKey: kCIInputImageKey)
+                                        filter.setValue(scale, forKey: kCIInputScaleKey)
+                                        filter.setValue(targetSize.width / (source.width * scale),
+                                                        forKey: kCIInputAspectRatioKey)
+                                        if let scaled = filter.outputImage { image = scaled }
+                                    }
+                                }
+                                // L'ORIGINE EST RAMENÉE À ZÉRO. `render(_:to:)` fait
+                                // correspondre l'origine de l'extent au coin du tampon :
+                                // un extent décalé d'une fraction de pixel après mise à
+                                // l'échelle décalerait toute l'image.
+                                if image.extent.origin != .zero {
+                                    image = image.transformed(by: CGAffineTransform(
+                                        translationX: -image.extent.origin.x,
+                                        y: -image.extent.origin.y))
+                                }
+
+                                if let overlayImage = overlayCache.image(at: time.seconds) {
+                                    image = overlayImage.composited(over: image)
+                                }
+
+                                guard let pool = adaptor.pixelBufferPool else {
+                                    reader.cancelReading()
+                                    state.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                        "réserve de tampons indisponible"))
+                                    return
+                                }
+                                var out: CVPixelBuffer?
+                                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
+                                guard let outBuffer = out else {
+                                    reader.cancelReading()
+                                    state.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                        "tampon de sortie indisponible"))
+                                    return
+                                }
+                                // ÉTIQUETTES RECOPIÉES DE LA SOURCE sur le tampon :
+                                // l'encodeur lit d'abord celles-ci, et un tampon nu le
+                                // laisse deviner. Elles disent la même chose que
+                                // l'espace du contexte et que les réglages de
+                                // l'écrivain — les trois s'accordent, sur la valeur
+                                // lue et non sur une valeur choisie.
+                                sourceColor.apply(to: outBuffer)
+                                context.render(image, to: outBuffer,
+                                               bounds: CGRect(origin: .zero, size: targetSize),
+                                               colorSpace: sourceColorSpace)
+                                guard adaptor.append(outBuffer, withPresentationTime: time) else {
+                                    reader.cancelReading()
+                                    state.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                        writer.error?.localizedDescription ?? "image refusée par l'écrivain"))
+                                    return
+                                }
+                                onProgress(min(0.99, time.seconds / total))
                             }
                         }
+                        state.attach(cont, on: queue)
+                    }
+                } onCancel: {
+                    state.cancel()
+                }
+            }
+            if let audioInput, let audioOutput, let audioReader {
+                group.addTask {
+                    let audioState = UpscaleState()
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                            let queue = DispatchQueue(label: "clipflow.upscale.audio")
+                            audioInput.requestMediaDataWhenReady(on: queue) {
+                                while audioInput.isReadyForMoreMediaData {
+                                    if audioState.isCancelled {
+                                        audioReader.cancelReading()
+
+                                        audioState.finish(cont, throwing: CancellationError())
+                                        return
+                                    }
+                                    guard let sample = audioOutput.copyNextSampleBuffer() else {
+
+                                        if audioReader.status == .completed {
+                                            audioState.finish(cont, throwing: nil, input: audioInput)
+                                        } else {
+                                            audioState.finish(cont, throwing: MontageUpscalerError.readerFailed(
+                                                audioReader.error?.localizedDescription ?? "lecture de la musique interrompue"))
+                                        }
+                                        return
+                                    }
+                                    guard audioInput.append(sample) else {
+
+                                        audioState.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                            writer.error?.localizedDescription ?? "écriture de la musique refusée"))
+                                        return
+                                    }
+                                }
+                            }
+                            audioState.attach(cont, on: queue)
+                        }
+                    } onCancel: {
+                        audioState.cancel()
                     }
                 }
-            } onCancel: {
-                audioState.cancel()
             }
+            // next() throws immediately on a failed producer. Exiting the group
+            // cancels its peer, whose continuation is explicitly resumed.
+            while let _ = try await group.next() { }
         }
 
         try Task.checkCancellation()
@@ -376,33 +376,55 @@ private final class UpscaleState: @unchecked Sendable {
     private let lock = NSLock()
     private var resumed = false
     private var cancelled = false
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var callbackQueue: DispatchQueue?
 
     var isCancelled: Bool {
         lock.lock(); defer { lock.unlock() }
         return cancelled
     }
 
-    func cancel() {
-        lock.lock(); defer { lock.unlock() }
-        cancelled = true
+    /// Attach after registering the AVFoundation callback. Cancellation before
+    /// registration is remembered, but cannot release the producer until its
+    /// callback has been registered and its writer is safe to clean up.
+    func attach(_ cont: CheckedContinuation<Void, Error>, on queue: DispatchQueue) {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return }
+        continuation = cont
+        callbackQueue = queue
+        let mustCancel = cancelled
+        lock.unlock()
+        if mustCancel {
+            queue.async { self.finish(cont, throwing: CancellationError()) }
+        }
     }
 
-    /// Reprend la continuation si personne ne l'a déjà fait.
-    func finish(_ cont: CheckedContinuation<Void, Error>, throwing error: Error?) {
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let pending = continuation
+        let queue = callbackQueue
+        lock.unlock()
+        // Do not rely on another readiness callback, but wait behind any active
+        // render/append on the same serial queue before allowing writer cleanup.
+        if let pending, let queue {
+            queue.async { self.finish(pending, throwing: CancellationError()) }
+        }
+    }
+
+    func finish(_ cont: CheckedContinuation<Void, Error>, throwing error: Error?,
+                input: AVAssetWriterInput? = nil) {
         lock.lock()
         guard !resumed else { lock.unlock(); return }
         resumed = true
+        continuation = nil
+        // Marking EOF and resuming are atomic relative to cancellation. An EOF
+        // callback arriving after cancellation cannot touch a cancelled writer.
+        if error == nil { input?.markAsFinished() }
         lock.unlock()
         if let error { cont.resume(throwing: error) } else { cont.resume() }
     }
 
-    func finish(_ cont: CheckedContinuation<Void, Never>) {
-        lock.lock()
-        guard !resumed else { lock.unlock(); return }
-        resumed = true
-        lock.unlock()
-        cont.resume()
-    }
 }
 
 /// Incrustations rendues UNE FOIS par état de visibilité.

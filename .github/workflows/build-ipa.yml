@@ -28,6 +28,10 @@ jobs:
         run: |
           git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
             "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" src
+          # Le build attend les tests : la branche peut avoir avancé entre-temps.
+          # Compiler exactement la révision qui vient d'être validée.
+          git -C src fetch --depth 1 origin "${GITHUB_SHA}"
+          git -C src checkout --detach "${GITHUB_SHA}"
 
       - name: Sélectionner Xcode 26 si présent
         run: |
@@ -93,6 +97,7 @@ jobs:
         run: |
           TAG="build-${{ github.run_number }}-r${{ github.run_attempt }}"
           gh release create "$TAG" ClipFlow-unsigned.ipa \
+            --target "${GITHUB_SHA}" \
             --title "IPA $TAG (${GITHUB_SHA:0:7})" \
             --notes "IPA non signée — à signer avec Sideloadly. IMPORTANT : laisser « Remove app extensions » DÉCOCHÉ (PlugIns/ClipFlowWidgets.appex rend la Live Activity/Dynamic Island ; sans lui, l'app fonctionne mais l'île reste muette, sans erreur). Compte gratuit : app + extension = 2 App IDs sur 10/7 jours à la PREMIÈRE signature ; re-signer les mêmes bundle IDs (mode Automatic) ne reconsomme rien. En cas d'erreur « maximum App IDs », attendre la fenêtre de 7 jours plutôt que de retirer l'extension." \
             -R "${{ github.repository }}"

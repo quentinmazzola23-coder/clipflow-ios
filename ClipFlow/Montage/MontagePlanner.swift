@@ -59,6 +59,32 @@ struct MontagePlan: Sendable, Equatable {
 
 enum MontagePlanner {
 
+    /// A smoothed window has its own time origin. Replace all ranges for one
+    /// clip only if the resulting samples fit the real replacement video track.
+    /// Returning nil leaves both the original plan and URL usable unchanged.
+    static func rebasingSource(in plan: MontagePlan, clipID: Int,
+                               originalWindow: CMTimeRange,
+                               replacementVideoRange: CMTimeRange) -> MontagePlan? {
+        guard originalWindow.isValid, replacementVideoRange.isValid,
+              CMTimeCompare(originalWindow.duration, .zero) > 0,
+              CMTimeCompare(replacementVideoRange.duration, .zero) > 0 else { return nil }
+        let indices = plan.placements.indices.filter { plan.placements[$0].clipID == clipID }
+        guard !indices.isEmpty else { return nil }
+        var rebased = plan
+        for index in indices {
+            let source = plan.placements[index].sourceRange
+            guard CMTimeCompare(source.start, originalWindow.start) >= 0,
+                  CMTimeCompare(source.end, originalWindow.end) <= 0 else { return nil }
+            let offset = CMTimeSubtract(source.start, originalWindow.start)
+            let range = CMTimeRange(start: CMTimeAdd(replacementVideoRange.start, offset),
+                                    duration: source.duration)
+            guard CMTimeCompare(range.start, replacementVideoRange.start) >= 0,
+                  CMTimeCompare(range.end, replacementVideoRange.end) <= 0 else { return nil }
+            rebased.placements[index].sourceRange = range
+        }
+        return rebased
+    }
+
     static func musicEntry(forClipID clipID: Int, in plan: MontagePlan) -> CMTime {
         if let placement = plan.placements.first(where: { $0.clipID == clipID }) {
             return CMTimeAdd(plan.musicStart, placement.timelineStart)

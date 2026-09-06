@@ -469,6 +469,9 @@ struct MontageView: View {
     private var planSummary: String {
         guard let plan else { return "" }
         if !plan.placements.isEmpty {
+            if !plan.skippedClipIDs.isEmpty {
+                return "\(plan.placements.count) clips prêts · \(plan.skippedClipIDs.count) écartés : durée trop longue pour le média ou la musique disponible. Ouvrez Clips puis Durée pour les raccourcir."
+            }
             return "\(plan.placements.count) clips prêts"
         }
         if project.visiblePassages.isEmpty {
@@ -489,6 +492,9 @@ struct MontageView: View {
                     + "et balayez vers la droite pour en reprendre."
             }
             return "Aucun clip exploitable ici : leurs fichiers n'ont pas pu être ouverts."
+        }
+        if project.visiblePassages.contains(where: { $0.durationChoice != .automatic }) {
+            return "\(plan.skippedClipIDs.count) clip(s) écarté(s) : leur durée dépasse le média ou la musique disponible. Ouvrez Clips puis Durée pour les raccourcir."
         }
         return "\(plan.skippedClipIDs.count) clip(s) écarté(s) : à cette densité, chaque coupe demande "
             + "\(range.sourceMin) ms de rush, plus que ce que contiennent vos clips. "

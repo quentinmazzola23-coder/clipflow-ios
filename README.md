@@ -1,8 +1,8 @@
 ﻿# ClipFlow — sélection rapide de rushes et ralenti interpolé (iOS)
 
 Application iPhone native (Swift / SwiftUI, iOS 26+) pour parcourir très vite des
-dizaines ou centaines de rushes, sélectionner des passages courts de **durée finale
-fixe** (ex. 1,3 s), puis exporter chaque passage **ralenti à 0,5×** avec
+dizaines ou centaines de rushes, sélectionner des passages courts, régler leur
+**durée finale en secondes ou en temps musicaux**, puis exporter chaque passage **ralenti à 0,5×** avec
 **interpolation d'images par flux optique** (VideoToolbox `VTFrameProcessor`).
 
 Entièrement hors ligne : aucun serveur, aucun compte, aucune analytique.
@@ -39,7 +39,8 @@ images de sortie disponibles.
 La publication d'une IPA dépend des tests iOS, des tests de calcul et des tests
 sur les fichiers réellement encodés. Le banc d'essai vérifie les recadrages,
 les quatre orientations, les couleurs SDR et HLG, les durées et les nombres
-d'images. Une erreur de recadrage est remontée à l'utilisateur et ne produit
+d'images. Le simulateur vérifie aussi l'agrandissement SDR/HLG/PQ, la conservation
+de dix secondes de musique et l'annulation en cours d'export. Une erreur de recadrage est remontée à l'utilisateur et ne produit
 plus un faux succès avec le fichier au format d'origine.
 
 ## Structure

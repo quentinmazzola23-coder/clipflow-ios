@@ -75,4 +75,52 @@ struct ClipDurationTests {
             #expect(passage.sourceDuration.seconds == 0.65)
         }
     }
+
+    @Test func musicalExtensionBuildsCacheCoveringRationalBeatBeyondRoundedCentisecond() async throws {
+        let store = try container()
+        let sourceName = "duration-source-\(UUID().uuidString).mov"
+        let oldName = "duration-cache-\(UUID().uuidString).mov"
+        let sourceURL = StorageManager.url(forSourceRelativePath: sourceName)
+        let oldURL = StorageManager.url(forCachedRangeRelativePath: oldName)
+        let generatedSource = try await SyntheticVideoFactory.makeClip(fps: 60, frames: 120)
+        let generatedCache = try await SyntheticVideoFactory.makeClip(fps: 60, frames: 6)
+        try FileManager.default.moveItem(at: generatedSource, to: sourceURL)
+        try FileManager.default.moveItem(at: generatedCache, to: oldURL)
+        let rush = Rush()
+        rush.localSourceRelativePath = sourceName
+        let passage = Passage()
+        passage.rush = rush
+        passage.setStart(CMTime(value: 1, timescale: 2))
+        passage.cachedRangeRelativePath = oldName
+        passage.cachedRangeOffsetValue = 1
+        passage.cachedRangeOffsetTimescale = 2
+        passage.finalDurationCentiseconds = 10
+        passage.sourceDurationValue = 1
+        passage.sourceDurationTimescale = 20
+        store.mainContext.insert(rush)
+        store.mainContext.insert(passage)
+        try store.mainContext.save()
+        defer {
+            try? FileManager.default.removeItem(at: sourceURL)
+            try? FileManager.default.removeItem(at: oldURL)
+            if let path = passage.cachedRangeRelativePath {
+                try? FileManager.default.removeItem(at: StorageManager.url(forCachedRangeRelativePath: path))
+            }
+        }
+        let music = BeatMap(bpm: 180, beatTimes: [0, 1.0 / 3, 2.0 / 3, 1],
+                            energies: [1, 1, 1, 1], sections: [.drop, .drop, .drop, .drop],
+                            duration: 1, suggestedWindowStart: 0, waveform: [])
+        try await ClipDurationEditor.apply(.beats(halfUnits: 2), to: passage,
+                                           map: music, musicStart: 0, in: store.mainContext)
+        #expect(passage.cachedRangeRelativePath != oldName)
+        #expect(passage.finalDurationCentiseconds == 33)
+        #expect(CMTimeCompare(passage.sourceDuration, CMTime(value: 1, timescale: 6)) >= 0)
+        let source = try #require(MediaAvailabilityService.exportSource(for: passage))
+        let asset = AVURLAsset(url: source.url)
+        defer { withExtendedLifetime(asset) {} }
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try #require(tracks.first)
+        let range = try await track.load(.timeRange)
+        #expect(CMTimeCompare(source.rangeInFile.end, range.end) <= 0)
+    }
 }
