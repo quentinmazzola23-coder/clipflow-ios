@@ -19,11 +19,15 @@ import AVFoundation
 
 struct MontageClipPreview: View {
     let passage: Passage
+    var beatMap: BeatMap? = nil
+    var onChanged: () -> Void = {}
 
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
     @State private var loopObserver: NSObjectProtocol?
     @State private var unavailable = false
+    @State private var showDuration = false
+    @State private var durationRevision = 0
 
     var body: some View {
         NavigationStack {
@@ -44,6 +48,21 @@ struct MontageClipPreview: View {
                 }
             }
             .navigationTitle(passage.rush?.originalFilename ?? "Clip")
+            .safeAreaInset(edge: .bottom) {
+                HStack {
+                    Text(passage.durationChoice == .automatic
+                         ? ExactDuration(centiseconds: passage.finalDurationCentiseconds).label
+                         : passage.durationChoice.label)
+                        .font(.subheadline.monospacedDigit())
+                    Spacer()
+                    Button {
+                        player?.pause()
+                        showDuration = true
+                    } label: { Label("Durée", systemImage: "timer") }
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding().background(.ultraThinMaterial)
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -51,7 +70,10 @@ struct MontageClipPreview: View {
                 }
             }
         }
-        .task { await load() }
+        .sheet(isPresented: $showDuration, onDismiss: { durationRevision += 1 }) {
+            ClipDurationSheet(passage: passage, beatMap: beatMap) { onChanged() }
+        }
+        .task(id: durationRevision) { await load() }
         .onDisappear {
             // Le lecteur ET son observateur partent ensemble : un observateur
             // survivant relancerait la lecture d'un élément que plus personne
@@ -66,6 +88,11 @@ struct MontageClipPreview: View {
     }
 
     private func load() async {
+        player?.pause()
+        if let loopObserver { NotificationCenter.default.removeObserver(loopObserver) }
+        loopObserver = nil
+        player = nil
+        unavailable = false
         guard let source = MediaAvailabilityService.exportSource(for: passage) else {
             unavailable = true
             return

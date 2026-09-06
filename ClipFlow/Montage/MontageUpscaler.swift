@@ -29,6 +29,7 @@ import AVFoundation
 import CoreImage
 import CoreVideo
 import CoreGraphics
+import VideoToolbox
 import UIKit
 
 enum MontageUpscalerError: Error, LocalizedError {
@@ -61,20 +62,20 @@ enum MontageUpscaler {
                         overlays: [ResolvedOverlay],
                         frameRate: Int32,
                         onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        try Task.checkCancellation()
         let asset = AVURLAsset(url: source)
         guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
             throw MontageUpscalerError.noVideoTrack
         }
         let duration = try await asset.load(.duration)
-        // COLORIMÉTRIE LUE SUR LA PISTE, jamais supposée.
-        //
-        // Cette passe posait 709 en quatre endroits — espace de travail, espace
-        // de sortie, attachements du tampon, réglages de l'écrivain — sans
-        // jamais regarder ce que l'intermédiaire portait vraiment. Tant qu'il
-        // est en 709 l'aller-retour est neutre ; dès qu'il ne l'est pas, la
-        // passe grave l'étiquette fausse dans le fichier final et rend le
-        // défaut indétectable en aval. Conserver vaut mieux qu'affirmer.
-        let sourceColor = ColorTags(track: try? await videoTrack.load(.formatDescriptions))
+        let sourceColor = VideoColorMetadata(
+            formatDescriptions: try await videoTrack.load(.formatDescriptions))
+        guard let sourceColorSpace = sourceColor.colorSpace else {
+            throw MontageUpscalerError.readerFailed("espace colorimétrique non pris en charge")
+        }
+        // HDR must never be quantized to BGRA 8-bit and then labelled HLG/PQ.
+        let pixelFormat = sourceColor.isHDR
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         let audioTrack = try await asset.loadTracks(withMediaType: .audio).first
 
         let output = source.deletingLastPathComponent()
@@ -86,13 +87,11 @@ enum MontageUpscaler {
         do { reader = try AVAssetReader(asset: asset) }
         catch { throw MontageUpscalerError.readerFailed(error.localizedDescription) }
 
-        // BGRA : la chaîne de l'app est en BGRA de bout en bout, et mélanger
-        // les espaces de pixels a déjà coûté des inversions de chroma.
         let videoOutput = AVAssetReaderTrackOutput(
             track: videoTrack,
-            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String:
-                                kCVPixelFormatType_32BGRA])
-        videoOutput.alwaysCopiesSampleData = false
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+                             AVVideoAllowWideColorKey: true])
+        videoOutput.alwaysCopiesSampleData = true
         guard reader.canAdd(videoOutput) else {
             throw MontageUpscalerError.readerFailed("sortie vidéo refusée")
         }
@@ -104,14 +103,15 @@ enum MontageUpscaler {
         // pas. Deux lecteurs indépendants lisent le même fichier sans se gêner.
         var audioReader: AVAssetReader?
         var audioOutput: AVAssetReaderTrackOutput?
-        if let audioTrack, let second = try? AVAssetReader(asset: asset) {
-            // Passthrough : la musique n'a aucune raison d'être réencodée.
+        if let audioTrack {
+            let second = try AVAssetReader(asset: asset)
             let out = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
-            if second.canAdd(out) {
-                second.add(out)
-                audioReader = second
-                audioOutput = out
+            guard second.canAdd(out) else {
+                throw MontageUpscalerError.readerFailed("piste musicale refusée")
             }
+            second.add(out)
+            audioReader = second
+            audioOutput = out
         }
 
         // MARK: Écriture
@@ -119,16 +119,29 @@ enum MontageUpscaler {
         do { writer = try AVAssetWriter(outputURL: output, fileType: .mov) }
         catch { throw MontageUpscalerError.writerFailed(error.localizedDescription) }
 
+        var completed = false
+        defer {
+            if !completed {
+                reader.cancelReading()
+                audioReader?.cancelReading()
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: output)
+            }
+        }
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: bitrate(for: targetSize, fps: frameRate),
+            AVVideoExpectedSourceFrameRateKey: Int(frameRate),
+        ]
+        if sourceColor.isHDR {
+            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
+        }
         let videoInput = AVAssetWriterInput(
             mediaType: .video,
             outputSettings: [
                 AVVideoCodecKey: AVVideoCodecType.hevc,
                 AVVideoWidthKey: Int(targetSize.width),
                 AVVideoHeightKey: Int(targetSize.height),
-                AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: bitrate(for: targetSize, fps: frameRate),
-                    AVVideoExpectedSourceFrameRateKey: Int(frameRate),
-                ],
+                AVVideoCompressionPropertiesKey: compression,
                 // FICHIER ÉTIQUETÉ COMME LA SOURCE. Sans ces clés, le .mov
                 // sort sans description de couleur et le lecteur retombe sur
                 // une convention. Avec une valeur choisie plutôt que lue, il
@@ -139,7 +152,7 @@ enum MontageUpscaler {
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: videoInput,
             sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
                 kCVPixelBufferWidthKey as String: Int(targetSize.width),
                 kCVPixelBufferHeightKey as String: Int(targetSize.height),
             ])
@@ -152,7 +165,11 @@ enum MontageUpscaler {
         if audioOutput != nil {
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
             input.expectsMediaDataInRealTime = false
-            if writer.canAdd(input) { writer.add(input); audioInput = input }
+            guard writer.canAdd(input) else {
+                throw MontageUpscalerError.writerFailed("piste musicale refusée")
+            }
+            writer.add(input)
+            audioInput = input
         }
 
         guard reader.startReading() else {
@@ -169,23 +186,12 @@ enum MontageUpscaler {
         }
         writer.startSession(atSourceTime: .zero)
 
-        // ESPACE DE COREIMAGE ACCORDÉ SUR LA SOURCE.
-        //
-        // Sans espace déclaré, CoreImage rendait dans le sien — du sRGB — sur un
-        // tampon nu, pendant que l'écrivain déclarait autre chose. sRGB et
-        // Rec.709 partageant leurs primaires et leur blanc, l'écart était
-        // purement une courbe de transfert, donc ACHROMATIQUE : quelques pour
-        // cent de contraste, jamais une dominante de couleur. La corriger était
-        // juste ; y voir la cause d'un voile rougeâtre était une erreur, et ce
-        // commentaire existe pour ne pas la refaire.
-        //
-        // En accordant l'espace de travail ET celui de sortie sur ce que porte
-        // la source, la passe devient l'IDENTITÉ colorimétrique : les octets la
-        // traversent sans conversion, quelle que soit l'étiquette d'origine.
-
-        var contextOptions: [CIContextOption: Any] = [.useSoftwareRenderer: false]
-        contextOptions[.workingColorSpace] = sourceColor.colorSpace
-        contextOptions[.outputColorSpace] = sourceColor.colorSpace
+        // Render explicitly into the source's RGB space, and keep intermediate
+        // precision above 8 bits for HDR (including composited overlays).
+        var contextOptions: [CIContextOption: Any] = [.useSoftwareRenderer: false,
+                                                     .workingFormat: CIFormat.RGBAh]
+        contextOptions[.workingColorSpace] = sourceColorSpace
+        contextOptions[.outputColorSpace] = sourceColorSpace
         let context = CIContext(options: contextOptions)
         let overlayCache = OverlayImageCache(overlays: overlays, size: targetSize)
         let total = max(duration.seconds, 0.001)
@@ -282,7 +288,9 @@ enum MontageUpscaler {
                         // l'écrivain — les trois s'accordent, sur la valeur
                         // lue et non sur une valeur choisie.
                         sourceColor.apply(to: outBuffer)
-                        context.render(image, to: outBuffer)
+                        context.render(image, to: outBuffer,
+                                       bounds: CGRect(origin: .zero, size: targetSize),
+                                       colorSpace: sourceColorSpace)
                         guard adaptor.append(outBuffer, withPresentationTime: time) else {
                             reader.cancelReading(); videoInput.markAsFinished()
                             state.finish(cont, throwing: MontageUpscalerError.writerFailed(
@@ -298,45 +306,52 @@ enum MontageUpscaler {
         }
 
         // MARK: Passe audio
-        if let audioInput, let audioOutput {
+        try Task.checkCancellation()
+        if let audioInput, let audioOutput, let audioReader {
             let audioState = UpscaleState()
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                let queue = DispatchQueue(label: "clipflow.upscale.audio")
-                audioInput.requestMediaDataWhenReady(on: queue) {
-                    while audioInput.isReadyForMoreMediaData {
-                        guard let sample = audioOutput.copyNextSampleBuffer(),
-                              audioInput.append(sample) else {
-                            audioInput.markAsFinished()
-                            audioState.finish(cont)
-                            return
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    let queue = DispatchQueue(label: "clipflow.upscale.audio")
+                    audioInput.requestMediaDataWhenReady(on: queue) {
+                        while audioInput.isReadyForMoreMediaData {
+                            if audioState.isCancelled {
+                                audioReader.cancelReading()
+                                audioInput.markAsFinished()
+                                audioState.finish(cont, throwing: CancellationError())
+                                return
+                            }
+                            guard let sample = audioOutput.copyNextSampleBuffer() else {
+                                audioInput.markAsFinished()
+                                if audioReader.status == .completed {
+                                    audioState.finish(cont, throwing: nil)
+                                } else {
+                                    audioState.finish(cont, throwing: MontageUpscalerError.readerFailed(
+                                        audioReader.error?.localizedDescription ?? "lecture de la musique interrompue"))
+                                }
+                                return
+                            }
+                            guard audioInput.append(sample) else {
+                                audioInput.markAsFinished()
+                                audioState.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                    writer.error?.localizedDescription ?? "écriture de la musique refusée"))
+                                return
+                            }
                         }
                     }
                 }
-            }
-            // LE STATUT DU LECTEUR FAIT FOI, pas la fin de la boucle.
-            //
-            // `copyNextSampleBuffer` rend nil aussi bien à la fin de la piste
-            // qu'à la première défaillance. Le lecteur audio est démarré avant
-            // la passe vidéo et attend pendant tout l'agrandissement — plusieurs
-            // minutes — ce qui laisse largement le temps à une réinitialisation
-            // des services média de le tuer. Sans ce test, l'écriture
-            // réussissait, le montage était déposé dans Photos et annoncé
-            // réussi : SANS MUSIQUE. Sur une app dont la musique est le cœur,
-            // c'est un échec qu'il vaut mieux dire.
-            if let audioReader, audioReader.status == .failed {
-                writer.cancelWriting()
-                try? FileManager.default.removeItem(at: output)
-                throw MontageUpscalerError.readerFailed(
-                    audioReader.error?.localizedDescription
-                        ?? "lecture de la musique interrompue")
+            } onCancel: {
+                audioState.cancel()
             }
         }
 
+        try Task.checkCancellation()
         await writer.finishWriting()
-        if writer.status == .failed {
+        try Task.checkCancellation()
+        guard writer.status == .completed else {
             throw MontageUpscalerError.writerFailed(
-                writer.error?.localizedDescription ?? "échec inconnu")
+                writer.error?.localizedDescription ?? "fichier incomplet")
         }
+        completed = true
         onProgress(1)
         return output
     }
@@ -347,77 +362,6 @@ enum MontageUpscaler {
         let pixels = Double(size.width * size.height)
         let perPixelPerFrame = 0.09   // HEVC, contenu d'action
         return Int(pixels * Double(fps) * perPixelPerFrame)
-    }
-}
-
-/// Les étiquettes de couleur d'une piste, telles qu'elle les porte.
-///
-/// LUES, JAMAIS CHOISIES. La seconde passe du montage décode, redimensionne et
-/// réencode : c'est un aller-retour, pas une conversion. Tout ce qu'elle a à
-/// faire, c'est rendre les octets là où elle les a pris — et pour cela il faut
-/// savoir ce qu'ils disent, pas décider à leur place.
-///
-/// Le repli est le Rec.709, qui est ce qu'un lecteur suppose déjà devant une
-/// piste haute définition sans description. Il ne change donc rien à
-/// l'interprétation ; il la rend seulement explicite.
-private struct ColorTags {
-    var primaries: String
-    var transferFunction: String
-    var yCbCrMatrix: String
-
-    init(track formatDescriptions: [CMFormatDescription]?) {
-        func extension_(_ key: CFString) -> String? {
-            guard let description = formatDescriptions?.first,
-                  let value = CMFormatDescriptionGetExtension(description, extensionKey: key)
-            else { return nil }
-            return value as? String
-        }
-        primaries = extension_(kCMFormatDescriptionExtension_ColorPrimaries)
-            ?? (kCVImageBufferColorPrimaries_ITU_R_709_2 as String)
-        transferFunction = extension_(kCMFormatDescriptionExtension_TransferFunction)
-            ?? (kCVImageBufferTransferFunction_ITU_R_709_2 as String)
-        yCbCrMatrix = extension_(kCMFormatDescriptionExtension_YCbCrMatrix)
-            ?? (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
-    }
-
-    /// Espace à donner à CoreImage pour que la passe soit l'identité.
-    var colorSpace: CGColorSpace {
-        let attachments: [CFString: Any] = [
-            kCVImageBufferColorPrimariesKey: primaries as CFString,
-            kCVImageBufferTransferFunctionKey: transferFunction as CFString,
-            kCVImageBufferYCbCrMatrixKey: yCbCrMatrix as CFString,
-        ]
-        if let space = CVImageBufferCreateColorSpaceFromAttachments(
-            attachments as CFDictionary
-        )?.takeRetainedValue() {
-            return space
-        }
-        // Espace introuvable (combinaison exotique) : le Rec.709 est la
-        // convention que le lecteur appliquerait de toute façon.
-        return CGColorSpace(name: CGColorSpace.itur_709)
-            ?? CGColorSpaceCreateDeviceRGB()
-    }
-
-    /// Ce que l'écrivain doit déclarer sur le fichier produit.
-    var writerProperties: [String: Any] {
-        [
-            AVVideoColorPrimariesKey: primaries,
-            AVVideoTransferFunctionKey: transferFunction,
-            AVVideoYCbCrMatrixKey: yCbCrMatrix,
-        ]
-    }
-
-    /// Recopie les étiquettes sur un tampon de sortie.
-    ///
-    /// Reposées à CHAQUE image : un tampon recyclé par le pool garde les
-    /// siennes, mais un tampon neuf sort nu, et l'encodeur lit d'abord celles-ci.
-    func apply(to buffer: CVPixelBuffer) {
-        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey,
-                              primaries as CFString, .shouldPropagate)
-        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey,
-                              transferFunction as CFString, .shouldPropagate)
-        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey,
-                              yCbCrMatrix as CFString, .shouldPropagate)
     }
 }
 

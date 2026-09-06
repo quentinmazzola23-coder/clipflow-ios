@@ -220,7 +220,7 @@ struct MontageView: View {
             }
         }
         .sheet(isPresented: $showClips) {
-            MontageClipsSheet(project: project) {
+            MontageClipsSheet(project: project, beatMap: beatMap) {
                 // L'ordre ou le contenu a changé : le plan décrit un montage
                 // qui n'existe plus.
                 rebuildTask?.cancel()
@@ -1182,7 +1182,8 @@ struct MontageView: View {
             // Vrai seulement pour la plage cachée nue — la seule qu'il reste
             // quelque chose à lisser.
             let mayNeedSmoothing: Bool
-            if let smoothedPath = passage.smoothedRangeRelativePath,
+            if passage.durationChoice == .automatic,
+               let smoothedPath = passage.smoothedRangeRelativePath,
                FileManager.default.fileExists(
                    atPath: StorageManager.url(forCachedRangeRelativePath: smoothedPath).path) {
                 url = StorageManager.url(forCachedRangeRelativePath: smoothedPath)
@@ -1214,7 +1215,8 @@ struct MontageView: View {
                 startInFile: CMTimeMaximum(startInFile, trackRange.start),
                 fileDuration: trackRange.end,
                 speed: RationalSpeed(numerator: passage.speedNumerator,
-                                     denominator: passage.speedDenominator)
+                                     denominator: passage.speedDenominator),
+                durationChoice: passage.durationChoice
             ))
             sources[index] = url
             crops[index] = passage.cropCenter
@@ -1263,8 +1265,17 @@ struct MontageView: View {
         // Deux reconstructions peuvent être en vol : celle qui n'est plus la
         // dernière se jette au lieu d'écraser le bon plan.
         guard !Task.isCancelled, generation == planGeneration else { return }
-        let slots = map.slots(from: start, density: cutDensity)
-        plan = MontagePlanner.plan(slots: slots, clips: candidates, windowStart: start)
+        plan = MontagePlanner.plan(map: map, density: cutDensity, clips: candidates, windowStart: start)
+        // A long individual choice must never be replaced by a four-second
+        // smoothing cache. Retain the full-quality original for these clips.
+        if let plan {
+            for placement in plan.placements {
+                if let request = smoothing[placement.clipID],
+                   CMTimeCompare(placement.sourceRange.end, request.sourceRange.end) > 0 {
+                    smoothing.removeValue(forKey: placement.clipID)
+                }
+            }
+        }
         clipSources = sources
         clipCrops = crops
         smoothingRequests = smoothing

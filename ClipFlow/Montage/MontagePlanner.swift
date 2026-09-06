@@ -29,6 +29,7 @@ struct MontageClipCandidate: Sendable, Equatable {
     var fileDuration: CMTime
     /// Vitesse de lecture du passage (1/2 = ralenti 0,5×).
     var speed: RationalSpeed
+    var durationChoice: ClipDurationChoice = .automatic
 }
 
 /// Un clip posé sur un créneau.
@@ -57,6 +58,68 @@ struct MontagePlan: Sendable, Equatable {
 }
 
 enum MontagePlanner {
+
+    /// Variable lengths share a single boundary between adjacent clips. The
+    /// original path remains unchanged for projects without individual choices.
+    static func plan(map: BeatMap, density: CutDensity,
+                     clips: [MontageClipCandidate], windowStart: Double) -> MontagePlan {
+        guard clips.contains(where: { $0.durationChoice != .automatic }) else {
+            return plan(slots: map.slots(from: windowStart, density: density),
+                        clips: clips, windowStart: windowStart)
+        }
+        let empty = MontagePlan(placements: [], skippedClipIDs: [], totalDuration: .zero,
+                                musicStart: CMTime(seconds: windowStart, preferredTimescale: timescale))
+        guard map.beatTimes.count >= 2, map.beatTimes.count == map.sections.count,
+              let firstIndex = map.beatTimes.firstIndex(where: { $0 >= windowStart }) else { return empty }
+        let origin = CMTime(seconds: map.beatTimes[firstIndex], preferredTimescale: timescale)
+        var current = origin
+        var position = Double(firstIndex)
+        var placements: [MontagePlacement] = []
+        var skipped: [Int] = []
+        for clip in clips {
+            let end: CMTime
+            let nextPosition: Double
+            switch clip.durationChoice {
+            case .exact(let centiseconds):
+                guard centiseconds >= 10 else { skipped.append(clip.id); continue }
+                end = CMTimeAdd(current, ExactDuration(centiseconds: centiseconds).cmTime)
+                // A precise clip may use the tail after the last detected beat.
+                nextPosition = map.beatPosition(at: end.seconds) ?? Double(map.beatTimes.count)
+            case .automatic, .beats:
+                let count: Double
+                if case .beats(let units) = clip.durationChoice {
+                    guard units > 0 else { skipped.append(clip.id); continue }
+                    count = Double(units) / 2
+                } else { count = density.beatsPerCut }
+                nextPosition = position + count
+                guard let seconds = map.time(atBeatPosition: nextPosition) else {
+                    skipped.append(clip.id); continue
+                }
+                end = CMTime(seconds: seconds, preferredTimescale: timescale)
+            }
+            let duration = CMTimeSubtract(end, current)
+            guard duration.seconds >= BeatMap.minimumSlotDuration,
+                  end.seconds <= map.duration + 1.0 / Double(timescale),
+                  clip.speed.numerator > 0, clip.speed.denominator > 0,
+                  CMTimeCompare(clip.startInFile, .zero) >= 0 else {
+                skipped.append(clip.id); continue
+            }
+            let required = TimeMath.reduce(CMTimeMultiplyByRatio(duration,
+                multiplier: Int32(clip.speed.numerator), divisor: Int32(clip.speed.denominator)))
+            guard CMTimeCompare(CMTimeAdd(clip.startInFile, required), clip.fileDuration) <= 0 else {
+                skipped.append(clip.id); continue
+            }
+            let sectionIndex = min(max(Int(position.rounded(.down)), 0), map.sections.count - 1)
+            placements.append(MontagePlacement(clipID: clip.id, slotIndex: placements.count,
+                sourceRange: CMTimeRange(start: clip.startInFile, duration: required),
+                timelineStart: CMTimeSubtract(current, origin), timelineDuration: duration,
+                section: map.sections[sectionIndex]))
+            current = end
+            position = nextPosition
+        }
+        return MontagePlan(placements: placements, skippedClipIDs: skipped,
+                           totalDuration: CMTimeSubtract(current, origin), musicStart: origin)
+    }
 
     /// Base de temps commune du montage. 600 divise 24, 30 et 60 i/s.
     static let timescale: CMTimeScale = 600

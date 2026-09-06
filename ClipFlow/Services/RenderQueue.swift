@@ -282,6 +282,10 @@ final class RenderQueueController {
             }
         }
 
+        // Resolve musical lengths once per project for this run, and attach
+        // them to stable model IDs rather than positions that can be reordered.
+        var rhythmicPlacements: [PersistentIdentifier: [PersistentIdentifier: MontagePlacement]] = [:]
+
         while !pendingPassageIDs.isEmpty {
             if Task.isCancelled { return }
             if userPaused { return }
@@ -328,12 +332,42 @@ final class RenderQueueController {
             }
 
             // Préparation du job sur le MainActor (lecture SwiftData), rendu hors MainActor.
-            guard let source = MediaAvailabilityService.exportSource(for: passage) else {
+            guard var source = MediaAvailabilityService.exportSource(for: passage) else {
                 passage.exportState = .failed
                 passage.lastExportError = "Source indisponible hors ligne (ni plage cachée, ni copie locale)."
                 snapshot.failedJobs += 1
                 try? context.save()
                 continue
+            }
+
+            var finalDuration = ExactDuration(centiseconds: passage.finalDurationCentiseconds)
+            if passage.durationChoiceRaw == "beats" {
+                let projectID = project.persistentModelID
+                if rhythmicPlacements[projectID] == nil {
+                    let passageIDs = project.orderedPassages.map(\.persistentModelID)
+                    let rhythmicPlan = await ClipDurationEditor.rhythmicPlan(for: project)
+                    var byPassage: [PersistentIdentifier: MontagePlacement] = [:]
+                    for placement in rhythmicPlan?.placements ?? [] {
+                        if passageIDs.indices.contains(placement.clipID) {
+                            byPassage[passageIDs[placement.clipID]] = placement
+                        }
+                    }
+                    rhythmicPlacements[projectID] = byPassage
+                }
+                if Task.isCancelled {
+                    passage.exportState = .notExported
+                    try? context.save()
+                    return
+                }
+                guard let placement = rhythmicPlacements[projectID]?[passageID] else {
+                    passage.exportState = .failed
+                    passage.lastExportError = "Durée musicale indisponible ou média trop court. Vérifiez la musique et la durée de ce clip dans Montage."
+                    snapshot.failedJobs += 1
+                    try? context.save()
+                    continue
+                }
+                finalDuration = TimeMath.finalDuration(source: placement.timelineDuration, speed: .real)
+                source.rangeInFile.duration = placement.sourceRange.duration
             }
 
             // Nom d'export : numéro d'ordre + catégories.
@@ -379,7 +413,7 @@ final class RenderQueueController {
             let job = RenderJob(
                 sourceURL: source.url,
                 sourceRange: source.rangeInFile,
-                finalDuration: ExactDuration(centiseconds: passage.finalDurationCentiseconds),
+                finalDuration: finalDuration,
                 speed: RationalSpeed(numerator: passage.speedNumerator, denominator: passage.speedDenominator),
                 fps: project.exportFPS,
                 codec: project.exportCodec,
@@ -416,7 +450,7 @@ final class RenderQueueController {
             }
 
             do {
-                let result = try await VideoRenderPipeline.render(job: job) { progress in
+                var result = try await VideoRenderPipeline.render(job: job) { progress in
                     Task { @MainActor in
                         RenderQueueController.shared.snapshot.currentProgress = progress
                         RenderQueueController.shared.updateActivityThrottled()
@@ -430,32 +464,64 @@ final class RenderQueueController {
                 // même chose. Elle ne fait rien quand le rapport colle déjà et
                 // que le cadrage est au centre, ce qui est le cas courant.
                 var exportURL = result.outputURL
+                defer {
+                    try? FileManager.default.removeItem(at: result.outputURL)
+                    if exportURL != result.outputURL {
+                        try? FileManager.default.removeItem(at: exportURL)
+                    }
+                }
                 // Dimensions et poids RÉELLEMENT livrés, quand le recadrage a
                 // eu lieu : le bilan décrivait sinon le fichier intermédiaire,
                 // que personne ne verra jamais.
                 var deliveredWidth = result.width
                 var deliveredHeight = result.height
                 var deliveredBytes = result.fileSizeBytes
-                if let framed = try? await ClipReframer.reframe(
+                if let framed = try await ClipReframer.reframe(
                     source: result.outputURL,
                     outputFormat: project.outputFormat,
                     cropToFill: project.cropToFillOutput,
                     cropCenter: passage.cropCenter
                 ) {
-                    try? FileManager.default.removeItem(at: result.outputURL)
                     exportURL = framed
-                    let framedAsset = AVURLAsset(url: framed)
-                    if let track = try? await framedAsset.loadTracks(withMediaType: .video).first,
-                       let natural = try? await track.load(.naturalSize),
-                       let transform = try? await track.load(.preferredTransform) {
-                        let oriented = natural.applying(transform)
-                        deliveredWidth = Int(abs(oriented.width).rounded())
-                        deliveredHeight = Int(abs(oriented.height).rounded())
+                    // La seconde passe est aussi une écriture vidéo : son
+                    // fichier doit être relu avant d'être annoncé comme réussi.
+                    let verified = try await VideoRenderPipeline.verify(outputURL: framed)
+                    guard verified.frameCount == result.expectedFrameCount else {
+                        throw RenderError.verificationFailed(expected: result.expectedFrameCount,
+                                                             actual: verified.frameCount)
                     }
+                    guard abs(verified.duration - result.durationSeconds)
+                            <= 1.0 / Double(max(1, job.fps)) else {
+                        throw RenderError.writerFailed("Le recadrage a changé la durée du clip.")
+                    }
+                    let framedAsset = AVURLAsset(url: framed)
+                    guard let track = try await framedAsset.loadTracks(withMediaType: .video).first else {
+                        throw RenderError.writerFailed("Le clip recadré ne contient aucune piste vidéo.")
+                    }
+                    let (natural, transform, descriptions) = try await track.load(
+                        .naturalSize, .preferredTransform, .formatDescriptions)
+                    let oriented = CGRect(origin: .zero, size: natural).applying(transform).size
+                    deliveredWidth = Int(abs(oriented.width).rounded())
+                    deliveredHeight = Int(abs(oriented.height).rounded())
                     deliveredBytes = Int64(
-                        (try? framed.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                        try framed.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
                     )
+                    guard deliveredWidth > 0, deliveredHeight > 0, deliveredBytes > 0 else {
+                        throw RenderError.writerFailed("Le fichier recadré est vide ou invalide.")
+                    }
+                    result.durationSeconds = verified.duration
+                    result.frameCount = verified.frameCount
+                    result.duplicatePairs = verified.duplicatePairs
+                    result.artifactFrames = verified.anomalies
+                    result.maxOutputAnomaly = verified.maxAnomaly
+                    result.maxDeviatingTiles = verified.maxDeviatingTiles
+                    if let description = descriptions.first {
+                        result.codec = CMFormatDescriptionGetMediaSubType(description) == kCMVideoCodecType_HEVC
+                            ? "hevc" : result.codec
+                    }
+                    try? FileManager.default.removeItem(at: result.outputURL)
                 }
+                try Task.checkCancellation()
                 // Album par projet (réglage global) : sinon album commun.
                 let assetID = try await PhotoExportService.saveToPhotos(
                     fileURL: exportURL,

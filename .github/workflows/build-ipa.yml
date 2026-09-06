@@ -6,7 +6,7 @@ name: Build IPA (non signée)
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/export-color-clip-duration]
   workflow_dispatch:
 
 # Nécessaire pour publier l'IPA en release avec le jeton par défaut.
@@ -15,6 +15,7 @@ permissions:
 
 jobs:
   build:
+    needs: [tests, logique-pure, exports]
     # Image macOS avec Xcode 26 (SDK iOS 26 requis par le projet).
     # AUCUNE action GitHub (uses:) dans ce job : clone git direct et publication
     # en release via gh préinstallé — insensible aux pannes du service de
@@ -99,7 +100,6 @@ jobs:
   tests:
     runs-on: macos-26
     timeout-minutes: 40
-    continue-on-error: true # informatif : l'IPA reste produite même si un test casse
 
     steps:
       - uses: actions/checkout@v4
@@ -153,7 +153,7 @@ jobs:
       - name: Tests de logique pure
         run: |
           set -o pipefail
-          swift test --package-path . --no-parallel --filter 'DurationConversionTests|OpenEndSelectionTests|ColorProfileTests|TempoTests|SectionClassificationTests|SlotGenerationTests|SuggestedWindowTests|MontagePlanTests|AdaptiveGridTests|MusicTrackSlotTests|CropGeometryTests' 2>&1 | tee pure.log
+          swift test --package-path . --no-parallel --filter 'DurationConversionTests|OpenEndSelectionTests|ColorProfileTests|VideoColorMetadataTests|TempoTests|SectionClassificationTests|SlotGenerationTests|SuggestedWindowTests|MontagePlanTests|ClipDurationTests|AdaptiveGridTests|MusicTrackSlotTests|CropGeometryTests' 2>&1 | tee pure.log
 
       - name: Publier les echecs de logique pure (echec uniquement)
         if: failure()
@@ -164,6 +164,25 @@ jobs:
           [ -s pure-errors.txt ] || tail -100 pure.log > pure-errors.txt
           TAG="diag-pure-${{ github.run_number }}"
           gh release create "$TAG" pure-errors.txt --title "$TAG" --notes "Echecs logique pure du build ${{ github.run_number }}" -R "${{ github.repository }}" || gh release upload "$TAG" pure-errors.txt -R "${{ github.repository }}"
+
+  # L'IPA ne peut être publiée qu'après vérification des fichiers réellement
+  # encodés et recadrés : couleurs, orientation, durée et nombre d'images.
+  exports:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sélectionner Xcode 26
+        run: |
+          XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$XCODE_26" ]; then sudo xcode-select -s "$XCODE_26"; fi
+          swift --version
+      - name: Synchroniser le banc d'essai
+        run: bash PipelineHarness/sync-sources.sh
+      - name: Vérifier les exports encodés
+        run: |
+          bash PipelineHarness/run-with-watchdog.sh 600 \
+            swift test --package-path . --no-parallel --filter ExportIntegrityTests
 
   # BANC D'ESSAI DU VRAI MOTEUR (flux optique VideoToolbox).
   # Le simulateur n'embarque pas VTFrameProcessor et la variante « Designed

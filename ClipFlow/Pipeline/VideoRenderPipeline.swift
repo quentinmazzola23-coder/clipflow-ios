@@ -124,6 +124,34 @@ struct RenderColorProfile: Equatable, Sendable {
         }
     }
 
+    /// The file is authoritative; imported project metadata may be incomplete
+    /// or stale. SDR P3, 601 and 2020 must not be relabelled as Rec.709.
+    static func resolve(colorimetry: String, requestedCodec: String,
+                        formatDescriptions: [CMFormatDescription]) -> RenderColorProfile {
+        let fallback = resolve(colorimetry: colorimetry, requestedCodec: requestedCodec)
+        let tags = VideoColorMetadata(formatDescriptions: formatDescriptions,
+                                      fallback: fallback.metadata)
+        let actualLabel: String
+        switch tags.transferFunction {
+        case AVVideoTransferFunction_ITU_R_2100_HLG: actualLabel = "hlg"
+        case AVVideoTransferFunction_SMPTE_ST_2084_PQ: actualLabel = "pq"
+        default: actualLabel = "sdr"
+        }
+        var result = resolve(colorimetry: actualLabel, requestedCodec: requestedCodec)
+        result.primaries = tags.primaries
+        result.transferFunction = tags.transferFunction
+        result.yCbCrMatrix = tags.yCbCrMatrix
+        result.bufferPrimaries = tags.primaries
+        result.bufferTransferFunction = tags.transferFunction
+        result.bufferYCbCrMatrix = tags.yCbCrMatrix
+        return result
+    }
+
+    var metadata: VideoColorMetadata {
+        VideoColorMetadata(primaries: primaries, transferFunction: transferFunction,
+                           yCbCrMatrix: yCbCrMatrix)
+    }
+
     private static func hdr(transferFunction: String,
                             bufferTransferFunction: String,
                             label: String) -> RenderColorProfile {
@@ -302,8 +330,16 @@ final class VideoRenderPipeline {
         default:
             break
         }
+        let asset = AVURLAsset(url: job.sourceURL)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw RenderError.readerFailed("aucune piste vidéo")
+        }
+        let (naturalSize, transform, formatDescriptions) = try await track.load(
+            .naturalSize, .preferredTransform, .formatDescriptions
+        )
         let color = RenderColorProfile.resolve(colorimetry: job.colorimetry,
-                                               requestedCodec: job.codec)
+                                               requestedCodec: job.codec,
+                                               formatDescriptions: formatDescriptions)
 
         // HDR ⇒ AUCUNE interpolation, et c'est délibéré.
         //
@@ -316,13 +352,6 @@ final class VideoRenderPipeline {
         let skipFlowForHDR = color.isHDR && !job.forceFastEngine
         let useFastEngine = job.forceFastEngine || color.isHDR
 
-        let asset = AVURLAsset(url: job.sourceURL)
-        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
-            throw RenderError.readerFailed("aucune piste vidéo")
-        }
-        let (naturalSize, transform, formatDescriptions) = try await track.load(
-            .naturalSize, .preferredTransform, .formatDescriptions
-        )
         let encodeWidth = Int(abs(naturalSize.width))
         let encodeHeight = Int(abs(naturalSize.height))
 
@@ -470,6 +499,7 @@ final class VideoRenderPipeline {
         reader.timeRange = decodeRange
         let readerSettings: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: readerPixelFormat,
+            AVVideoAllowWideColorKey: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
         ]
         let readerOutput = AVAssetReaderTrackOutput(track: track, outputSettings: readerSettings)
@@ -537,7 +567,6 @@ final class VideoRenderPipeline {
             throw RenderError.writerFailed(writer.error?.localizedDescription ?? "startWriting")
         }
         writer.startSession(atSourceTime: .zero)
-        _ = formatDescriptions // extensions consultées via colorimétrie déjà extraite
 
         // --- Boucle de production : fenêtre glissante de deux images sources. ---
         var sourceIndex = -1
@@ -860,33 +889,24 @@ final class VideoRenderPipeline {
                                       color: RenderColorProfile = .sdr,
                                       untagged: inout Int) {
         guard source !== destination else { return }
-        if let attachments = CVBufferCopyAttachments(source, .shouldPropagate) {
-            CVBufferSetAttachments(destination, attachments, .shouldPropagate)
-        }
-        // `CVBufferCopyAttachments` renvoie un dictionnaire VIDE, pas nil,
-        // quand la source ne porte rien — tester la seule nullité laissait
-        // donc passer le cas à corriger (mesuré par le banc : compteur à 0 et
-        // image nue). Ce qui compte est l'état RÉEL de la destination.
-        let colorKeys = [
-            kCVImageBufferYCbCrMatrixKey,
-            kCVImageBufferColorPrimariesKey,
-            kCVImageBufferTransferFunctionKey,
+        // Pools recycle attachments too. Remove stale color values before
+        // copying; testing the destination used to mistake an old tag for a
+        // valid source tag. Fill each missing component independently.
+        let components: [(CFString, String)] = [
+            (kCVImageBufferColorPrimariesKey, color.bufferPrimaries),
+            (kCVImageBufferTransferFunctionKey, color.bufferTransferFunction),
+            (kCVImageBufferYCbCrMatrixKey, color.bufferYCbCrMatrix),
         ]
-        let hasAnyColorTag = colorKeys.contains { CVBufferCopyAttachment(destination, $0, nil) != nil }
-        // Un étiquetage PARTIEL est laissé tel quel : l'encodeur a de quoi
-        // travailler, et écraser ce que la source annonce serait pire. Seule
-        // l'absence TOTALE est comblée — et comptée.
-        guard !hasAnyColorTag else { return }
-        untagged += 1
-        // Les étiquettes du PROFIL DE RENDU, pas 709 en dur : sur un rendu
-        // HDR, combler avec du 709 réintroduirait une image délavée au milieu
-        // d'un clip correct — le défaut d'origine, en pire car isolé.
-        CVBufferSetAttachment(destination, kCVImageBufferColorPrimariesKey,
-                              color.bufferPrimaries as CFString, .shouldPropagate)
-        CVBufferSetAttachment(destination, kCVImageBufferTransferFunctionKey,
-                              color.bufferTransferFunction as CFString, .shouldPropagate)
-        CVBufferSetAttachment(destination, kCVImageBufferYCbCrMatrixKey,
-                              color.bufferYCbCrMatrix as CFString, .shouldPropagate)
+        let sourceHasNoColor = components.allSatisfy {
+            CVBufferCopyAttachment(source, $0.0, nil) == nil
+        }
+        if sourceHasNoColor { untagged += 1 }
+        for (key, fallback) in components {
+            CVBufferRemoveAttachment(destination, key)
+            let value = CVBufferCopyAttachment(source, key, nil) ?? (fallback as CFString)
+            CVBufferSetAttachment(destination, key, value, .shouldPropagate)
+        }
+
     }
 
     // MARK: - Failsafe anti-artefact
@@ -1047,6 +1067,7 @@ final class VideoRenderPipeline {
         reader.timeRange = range
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+            AVVideoAllowWideColorKey: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
         ])
         output.alwaysCopiesSampleData = false

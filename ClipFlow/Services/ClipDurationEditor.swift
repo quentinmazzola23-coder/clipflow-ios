@@ -1,0 +1,142 @@
+import Foundation
+import SwiftData
+import AVFoundation
+
+/// Changes a validated clip only after proving that its video covers the new
+/// range. If a longer cache is needed it is written and checked before swapping
+/// the references, so a failed edit leaves the previous selection usable.
+@MainActor
+enum ClipDurationEditor {
+    struct EditError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    /// Used by the editor and individual exports: both resolve musical lengths
+    /// against the current order, window and detected tempo, not a stale BPM.
+    static func rhythmicPlan(for project: ClipProject, map suppliedMap: BeatMap? = nil) async -> MontagePlan? {
+        let cachedMap = project.musicFilename.flatMap { MusicStore.cachedBeatMap(musicFilename: $0) }
+        guard let map = suppliedMap ?? cachedMap else { return nil }
+        let start = project.montageStartCentiseconds.map { Double($0) / 100 } ?? map.suggestedWindowStart
+        let density = CutDensity(rawValue: project.montageDensityRaw) ?? .standard
+        var candidates: [MontageClipCandidate] = []
+        for (index, passage) in project.orderedPassages.enumerated() {
+            guard !Task.isCancelled, passage.status != .rejete,
+                  let source = MediaAvailabilityService.exportSource(for: passage),
+                  let tracks = try? await AVURLAsset(url: source.url).loadTracks(withMediaType: .video),
+                  let track = tracks.first, let range = try? await track.load(.timeRange) else { continue }
+            candidates.append(MontageClipCandidate(id: index,
+                startInFile: CMTimeMaximum(source.rangeInFile.start, range.start), fileDuration: range.end,
+                speed: RationalSpeed(numerator: passage.speedNumerator, denominator: passage.speedDenominator),
+                durationChoice: passage.durationChoice))
+        }
+        return MontagePlanner.plan(map: map, density: density, clips: candidates, windowStart: start)
+    }
+
+    static func resolvedDuration(_ choice: ClipDurationChoice, passage: Passage,
+                                 map: BeatMap?, musicStart: Double?) -> ExactDuration? {
+        switch choice {
+        case .automatic: return ExactDuration(centiseconds: passage.finalDurationCentiseconds)
+        case .exact(let value):
+            guard (10...360_000).contains(value) else { return nil }
+            return ExactDuration(centiseconds: value)
+        case .beats(let units):
+            guard units > 0, let map,
+                  let first = map.beatTimes.firstIndex(where: {
+                      $0 >= (musicStart ?? map.suggestedWindowStart)
+                  }) else { return nil }
+            let start = musicStart ?? map.beatTimes[first]
+            let position = map.beatPosition(at: start) ?? Double(first)
+            guard let end = map.time(atBeatPosition: position + Double(units) / 2) else { return nil }
+            return TimeMath.finalDuration(source: CMTime(seconds: end - start, preferredTimescale: 600),
+                                          speed: .real)
+        }
+    }
+
+    static func apply(_ choice: ClipDurationChoice, to passage: Passage,
+                      map: BeatMap?, musicStart: Double?, in context: ModelContext) async throws {
+        try requireIdle()
+        guard let final = resolvedDuration(choice, passage: passage, map: map, musicStart: musicStart) else {
+            throw EditError(message: "Choisissez une durée valide. Pour les temps, choisissez d’abord une musique et attendez son analyse.")
+        }
+        let speed = RationalSpeed(numerator: passage.speedNumerator, denominator: passage.speedDenominator)
+        let required = TimeMath.sourceDuration(final: final, speed: speed)
+        var replacement: (filename: String, offset: CMTime)?
+        let existing = MediaAvailabilityService.exportSource(for: passage)
+        let existingCovers = await covers(existing?.url, start: existing?.rangeInFile.start, duration: required)
+        if choice != .automatic && !existingCovers {
+            guard let path = passage.rush?.localSourceRelativePath else {
+                throw EditError(message: "Le média conservé est trop court pour cette durée. Réimportez le rush original pour allonger ce clip.")
+            }
+            let source = StorageManager.url(forSourceRelativePath: path)
+            guard await covers(source, start: passage.start, duration: required) else {
+                throw EditError(message: "Cette durée dépasse la fin de la vidéo à partir du début de ce clip. Choisissez une durée plus courte.")
+            }
+            let filename = "range-\(UUID().uuidString).mov"
+            let destination = StorageManager.url(forCachedRangeRelativePath: filename)
+            let end = CMTimeAdd(passage.start, required)
+            guard let offset = await ProjectEditorView.remuxRange(source: source, destination: destination,
+                                                                  start: passage.start, end: end),
+                  await covers(destination, start: CMTimeSubtract(passage.start, offset), duration: required) else {
+                try? FileManager.default.removeItem(at: destination)
+                throw EditError(message: "Impossible de préparer la nouvelle plage vidéo. La durée précédente est conservée.")
+            }
+            StorageManager.excludeFromBackup(destination)
+            replacement = (filename, offset)
+        }
+        do { try Task.checkCancellation(); try requireIdle() }
+        catch {
+            if let replacement { try? FileManager.default.removeItem(at: StorageManager.url(forCachedRangeRelativePath: replacement.filename)) }
+            throw error
+        }
+        let previous = (passage.durationChoiceRaw, passage.durationBeatHalfUnits,
+                        passage.finalDurationCentiseconds, passage.sourceDurationValue,
+                        passage.sourceDurationTimescale, passage.cachedRangeRelativePath,
+                        passage.cachedRangeOffsetValue, passage.cachedRangeOffsetTimescale,
+                        passage.exportStateRaw, passage.lastExportError, passage.smoothedRangeRelativePath)
+        passage.durationChoice = choice
+        if choice != .automatic {
+            passage.finalDurationCentiseconds = final.centiseconds
+            passage.sourceDurationValue = required.value
+            passage.sourceDurationTimescale = required.timescale
+        }
+        if let replacement {
+            passage.cachedRangeRelativePath = replacement.filename
+            passage.cachedRangeOffsetValue = replacement.offset.value
+            passage.cachedRangeOffsetTimescale = replacement.offset.timescale
+        }
+        passage.smoothedRangeRelativePath = nil
+        passage.exportState = .notExported
+        passage.lastExportError = nil
+        do { try context.save() }
+        catch {
+            (passage.durationChoiceRaw, passage.durationBeatHalfUnits,
+             passage.finalDurationCentiseconds, passage.sourceDurationValue,
+             passage.sourceDurationTimescale, passage.cachedRangeRelativePath,
+             passage.cachedRangeOffsetValue, passage.cachedRangeOffsetTimescale,
+             passage.exportStateRaw, passage.lastExportError, passage.smoothedRangeRelativePath) = previous
+            if let replacement { try? FileManager.default.removeItem(at: StorageManager.url(forCachedRangeRelativePath: replacement.filename)) }
+            throw error
+        }
+        if replacement != nil, let old = previous.5 {
+            try? FileManager.default.removeItem(at: StorageManager.url(forCachedRangeRelativePath: old))
+        }
+        if let old = previous.10 {
+            try? FileManager.default.removeItem(at: StorageManager.url(forCachedRangeRelativePath: old))
+        }
+    }
+
+    private static func requireIdle() throws {
+        guard !RenderQueueController.shared.isBusy(), !MontageExportController.shared.isExporting else {
+            throw EditError(message: "Un export utilise actuellement les clips. Attendez sa fin avant de modifier une durée.")
+        }
+    }
+
+    private static func covers(_ url: URL?, start: CMTime?, duration: CMTime) async -> Bool {
+        guard let url, let start,
+              let tracks = try? await AVURLAsset(url: url).loadTracks(withMediaType: .video),
+              let track = tracks.first, let range = try? await track.load(.timeRange) else { return false }
+        return CMTimeCompare(start, range.start) >= 0
+            && CMTimeCompare(CMTimeAdd(start, duration), range.end) <= 0
+    }
+}

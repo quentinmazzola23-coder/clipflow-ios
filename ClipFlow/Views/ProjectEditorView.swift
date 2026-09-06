@@ -1828,7 +1828,7 @@ struct ProjectEditorView: View {
         case appendRefused
     }
 
-    nonisolated private static func remuxRange(source: URL,
+    nonisolated static func remuxRange(source: URL,
                                               destination: URL,
                                               start: CMTime,
                                               end: CMTime) async -> CMTime? {

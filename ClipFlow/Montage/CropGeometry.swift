@@ -39,6 +39,42 @@ import CoreGraphics
 
 enum CropGeometry {
 
+    /// Transform shared by the montage and individual clip exports.
+    static func fillTransform(size: CGSize,
+                              transform: CGAffineTransform,
+                              into renderSize: CGSize,
+                              cropToFill: Bool = true,
+                              cropCenter: CGPoint = centered) -> CGAffineTransform {
+        let oriented = size.applying(transform)
+        let orientedSize = CGSize(width: abs(oriented.width), height: abs(oriented.height))
+        guard orientedSize.width > 0, orientedSize.height > 0 else { return transform }
+
+        let scale = CropGeometry.scale(orientedSize: orientedSize,
+                                       renderSize: renderSize,
+                                       cropToFill: cropToFill)
+        // 1. Orientation native. 2. Recalage de l'origine (une rotation met
+        //    des coordonnées négatives). 3. Échelle. 4. Cadrage.
+        var result = transform
+        let bounds = CGRect(origin: .zero, size: size).applying(transform)
+        result = result.concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+        result = result.concatenating(CGAffineTransform(scaleX: scale, y: scale))
+        let scaledSize = CGSize(width: orientedSize.width * scale,
+                                height: orientedSize.height * scale)
+        // CADRAGE APRÈS L'ÉCHELLE, et l'ordre n'est pas indifférent : glissé
+        // avant, le décalage serait multiplié par `scale` — jusqu'à trois fois
+        // et demie de trop — et l'erreur resterait invisible sur un montage
+        // 16:9 vers 16:9, où l'échelle vaut 1.
+        let safe = CropGeometry.clamp(cropCenter,
+                                      orientedSize: orientedSize,
+                                      renderSize: renderSize,
+                                      cropToFill: cropToFill)
+        result = result.concatenating(CGAffineTransform(
+            translationX: renderSize.width / 2 - safe.x * scaledSize.width,
+            y: renderSize.height / 2 - safe.y * scaledSize.height
+        ))
+        return result
+    }
+
     /// Comportement historique : on garde le centre.
     static let centered = CGPoint(x: 0.5, y: 0.5)
 

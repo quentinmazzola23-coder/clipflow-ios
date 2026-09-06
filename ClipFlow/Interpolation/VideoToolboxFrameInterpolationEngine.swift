@@ -186,6 +186,7 @@ final class VideoToolboxFrameInterpolationEngine: FrameInterpolationEngine {
         // Frontière d'ENTRÉE : conversion vers le format négocié si nécessaire.
         let vtPrevious = usesDirectBGRA ? previous : try convert(previous, using: vtInputPool)
         let vtNext = usesDirectBGRA ? next : try convert(next, using: vtInputPool)
+        let frameColor = VideoColorMetadata(buffer: vtPrevious)
 
         guard let sourceFrame = VTFrameProcessorFrame(buffer: vtPrevious, presentationTimeStamp: previousPTS),
               let nextFrame = VTFrameProcessorFrame(buffer: vtNext, presentationTimeStamp: nextPTS) else {
@@ -209,6 +210,9 @@ final class VideoToolboxFrameInterpolationEngine: FrameInterpolationEngine {
             guard let buffer = buffer(from: vtDestinationPool) else {
                 throw InterpolationError.bufferAllocationFailed
             }
+            // A color tag applied after YCbCr -> RGB conversion is too late:
+            // that conversion would already have used an assumed matrix.
+            frameColor.apply(to: buffer)
             let pts = CMTimeAdd(base, CMTimeMultiplyByFloat64(span, multiplier: Float64(phase)))
             // Une phase strictement croissante DOIT donner un PTS strictement
             // croissant. Sinon la soumission est dégénérée : échec net plutôt
@@ -242,6 +246,7 @@ final class VideoToolboxFrameInterpolationEngine: FrameInterpolationEngine {
         } catch {
             throw InterpolationError.processingFailed(String(describing: error))
         }
+        for frame in destinationFrames { frameColor.apply(to: frame.buffer) }
 
         // Frontière de SORTIE : dépend du format du pool de DESTINATION, pas de
         // la branche d'entrée — les confondre laissait sortir du YCbCr annoncé
@@ -310,10 +315,24 @@ final class VideoToolboxFrameInterpolationEngine: FrameInterpolationEngine {
         guard let destination = buffer(from: pool) else {
             throw InterpolationError.bufferAllocationFailed
         }
+        let color = VideoColorMetadata(buffer: source)
+        color.apply(to: destination)
+        let properties: [(CFString, String)] = [
+            (kVTPixelTransferPropertyKey_DestinationColorPrimaries, color.primaries),
+            (kVTPixelTransferPropertyKey_DestinationTransferFunction, color.transferFunction),
+            (kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, color.yCbCrMatrix),
+        ]
+        for (key, value) in properties {
+            let status = VTSessionSetProperty(transferSession, key: key, value: value as CFString)
+            guard status == noErr else {
+                throw InterpolationError.processingFailed("Configuration de couleur refusée (\(status)).")
+            }
+        }
         let status = VTPixelTransferSessionTransferImage(transferSession, from: source, to: destination)
         guard status == noErr else {
             throw InterpolationError.processingFailed("Conversion de format échouée (\(status)).")
         }
+        color.apply(to: destination)
         return destination
     }
 }

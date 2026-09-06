@@ -27,6 +27,7 @@ import AVFoundation
 
 struct MontageClipsSheet: View {
     @Bindable var project: ClipProject
+    var beatMap: BeatMap? = nil
     /// Appelé quand l'ordre ou le contenu change : le plan doit être refait.
     var onChanged: () -> Void
 
@@ -94,7 +95,7 @@ struct MontageClipsSheet: View {
                 }
             }
             .sheet(item: $preview) { passage in
-                MontageClipPreview(passage: passage)
+                MontageClipPreview(passage: passage, beatMap: beatMap) { didChange = true }
             }
             // L'APERÇU MASQUE LE BOUTON « ANNULER » : le sursis est suspendu
             // tant qu'il est ouvert. Vérifier ce qu'on vient de supprimer est
@@ -282,6 +283,9 @@ private struct MontageClipRow: View {
 
     private var durationLabel: String {
         let seconds = Double(passage.finalDurationCentiseconds) / 100
-        return String(format: "%.2f s", seconds)
+        let duration = String(format: "%.2f s", seconds)
+        if passage.durationChoice == .automatic { return duration }
+        if case .beats = passage.durationChoice { return "\(passage.durationChoice.label) · \(duration)" }
+        return "\(duration) · personnalisée"
     }
 }

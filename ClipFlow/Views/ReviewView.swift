@@ -24,6 +24,7 @@ struct ReviewView: View {
     /// suppression la PLUS coûteuse de l'app — elle emporte le travail de
     /// sélection ET la plage cachée — et c'était la seule sans retour possible.
     @State private var undo = DeletionUndo()
+    @State private var durationPassage: Passage?
 
     /// Ordre de relecture = ordre de capture (rush, puis position dans le rush).
     private var reviewOrder: [Passage] {
@@ -64,6 +65,13 @@ struct ReviewView: View {
                     )
                     .contentShape(Rectangle())
                     .onTapGesture { playOne(passage) }
+                    .swipeActions(edge: .leading) {
+                        Button {
+                            stopPlayAll()
+                            durationPassage = passage
+                        } label: { Label("Durée", systemImage: "timer") }
+                            .tint(Theme.accent)
+                    }
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
                             delete(passage)
@@ -84,6 +92,12 @@ struct ReviewView: View {
             Text(blockedMessage ?? "")
         }
         .navigationTitle("Relecture")
+        .sheet(item: $durationPassage) { passage in
+            ClipDurationSheet(passage: passage) {}
+        }
+        .onChange(of: durationPassage?.persistentModelID) { _, shown in
+            if shown != nil { undo.hold() } else { undo.resume() }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {

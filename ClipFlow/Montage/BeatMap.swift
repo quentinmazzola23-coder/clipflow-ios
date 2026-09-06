@@ -17,6 +17,25 @@
 
 import Foundation
 
+/// A clip may follow the project rhythm, hold a precise duration, or span a
+/// chosen number of half-beats. Integer half-beats also represent 3, 5, 6… beats.
+enum ClipDurationChoice: Equatable, Sendable {
+    case automatic
+    case exact(centiseconds: Int)
+    case beats(halfUnits: Int)
+
+    static let beatOptions = [1, 2, 4, 6, 8, 10, 12, 14, 16, 32]
+
+    var label: String {
+        switch self {
+        case .automatic: return "Rythme du montage"
+        case .exact(let value): return ExactDuration(centiseconds: value).label
+        case .beats(let units):
+            return units == 1 ? "½ temps" : "\(units / 2) temps"
+        }
+    }
+}
+
 /// Rôle d'un beat dans le morceau — AFFICHAGE uniquement.
 enum BeatSection: String, Codable, Sendable, CaseIterable {
     case drop
@@ -95,6 +114,28 @@ struct BeatSlot: Equatable, Sendable {
 }
 
 extension BeatMap {
+
+    /// Interpolates fractional beats on the detected grid, preserving tempo
+    /// changes. Exact seconds can leave a fractional phase; subsequent musical
+    /// lengths preserve that phase instead of silently rounding the clip.
+    func time(atBeatPosition position: Double) -> Double? {
+        guard position.isFinite, position >= 0,
+              position <= Double(beatTimes.count - 1) else { return nil }
+        let index = Int(position.rounded(.down))
+        guard beatTimes.indices.contains(index) else { return nil }
+        if index == beatTimes.count - 1 { return beatTimes[index] }
+        return beatTimes[index] + (beatTimes[index + 1] - beatTimes[index]) * (position - Double(index))
+    }
+
+    func beatPosition(at time: Double) -> Double? {
+        guard time.isFinite, let first = beatTimes.first, let last = beatTimes.last,
+              time >= first, time <= last else { return nil }
+        if time == last { return Double(beatTimes.count - 1) }
+        guard let next = beatTimes.firstIndex(where: { $0 > time }), next > 0 else { return nil }
+        let span = beatTimes[next] - beatTimes[next - 1]
+        guard span > 0 else { return nil }
+        return Double(next - 1) + (time - beatTimes[next - 1]) / span
+    }
 
     /// Durée minimale d'un créneau exploitable.
     static let minimumSlotDuration = 0.10

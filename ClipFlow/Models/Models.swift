@@ -432,6 +432,31 @@ final class Passage {
     var speedNumerator: Int = 1
     var speedDenominator: Int = 2
 
+    /// Defaults preserve the rhythm of projects saved before individual lengths.
+    var durationChoiceRaw: String = "automatic"
+    var durationBeatHalfUnits: Int = 2
+
+    var durationChoice: ClipDurationChoice {
+        get {
+            switch durationChoiceRaw {
+            case "exact": return .exact(centiseconds: finalDurationCentiseconds)
+            case "beats": return .beats(halfUnits: max(1, durationBeatHalfUnits))
+            default: return .automatic
+            }
+        }
+        set {
+            switch newValue {
+            case .automatic: durationChoiceRaw = "automatic"
+            case .exact(let centiseconds):
+                durationChoiceRaw = "exact"
+                finalDurationCentiseconds = centiseconds
+            case .beats(let units):
+                durationChoiceRaw = "beats"
+                durationBeatHalfUnits = units
+            }
+        }
+    }
+
     /// Catégories attribuées, format "groupe:option".
     var categories: [String] = []
     var statusRaw: Int = PassageStatus.principal.rawValue

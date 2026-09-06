@@ -10,7 +10,7 @@
 //  le clip déposé dans Photos sortait au format de la caméra, cadrage ignoré.
 //  Deux chemins de sortie qui ne racontaient pas la même chose.
 //
-//  ELLE RÉUTILISE `MontageComposer.fillTransform`, et c'est tout l'intérêt.
+//  ELLE RÉUTILISE `CropGeometry.fillTransform`, comme le montage.
 //  Recalculer la géométrie ici aurait donné une seconde règle à tenir
 //  d'accord avec la première — et la moindre divergence de repère aurait
 //  produit un clip cadré autrement que le montage qui contient le même plan.
@@ -25,6 +25,20 @@ import Foundation
 import AVFoundation
 import CoreVideo
 import CoreGraphics
+
+enum ClipReframerError: Error, LocalizedError {
+    case invalidSource
+    case invalidDimensions
+    case exportUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidSource: return "Recadrage impossible : aucune piste vidéo lisible."
+        case .invalidDimensions: return "Recadrage impossible : dimensions vidéo invalides."
+        case .exportUnavailable: return "Recadrage impossible : encodeur HEVC indisponible."
+        }
+    }
+}
 
 enum ClipReframer {
 
@@ -41,18 +55,24 @@ enum ClipReframer {
                         outputFormat: MontageOutputFormat,
                         cropToFill: Bool,
                         cropCenter: CGPoint) async throws -> URL? {
+        try Task.checkCancellation()
         let asset = AVURLAsset(url: source)
-        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
-              let naturalSize = try? await track.load(.naturalSize),
-              let transform = try? await track.load(.preferredTransform) else { return nil }
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw ClipReframerError.invalidSource
+        }
+        let (naturalSize, transform, descriptions) = try await track.load(
+            .naturalSize, .preferredTransform, .formatDescriptions)
 
         let oriented = naturalSize.applying(transform)
         let orientedSize = CGSize(width: abs(oriented.width), height: abs(oriented.height))
-        guard orientedSize.width > 0, orientedSize.height > 0 else { return nil }
+        guard orientedSize.width.isFinite, orientedSize.height.isFinite,
+              orientedSize.width > 0, orientedSize.height > 0 else {
+            throw ClipReframerError.invalidDimensions
+        }
 
         let target = outputFormat.nativeRenderSize(sourceOriented: orientedSize,
                                                    cropToFill: cropToFill)
-        guard target.width > 0, target.height > 0 else { return nil }
+        guard target.width > 0, target.height > 0 else { throw ClipReframerError.invalidDimensions }
 
         // RIEN À FAIRE ? On ne réencode pas.
         //
@@ -77,25 +97,22 @@ enum ClipReframer {
         composition.renderSize = target
         // La cadence du fichier rendu est déjà la bonne : on la conserve telle
         // quelle plutôt que d'en imposer une seconde.
-        let nominal = (try? await track.load(.nominalFrameRate)) ?? 60
-        composition.frameDuration = CMTime(
-            value: 1, timescale: CMTimeScale(max(1, nominal.rounded()))
-        )
-
-        // AUCUN ESPACE FORCÉ, pour la même raison qu'au montage : ces
-        // propriétés imposeraient une matrice, et la colorimétrie d'un rush est
-        // déduite de sa seule fonction de transfert. Un fichier à matrice non
-        // standard serait classé « sdr » puis forcé en 709 — la façon la plus
-        // sûre de fabriquer la dominante qu'on cherche à éliminer. On laisse
-        // AVFoundation propager celle de la source, qui est étiquetée par le
-        // pipeline de rendu une étape plus tôt.
+        let nominal = try await track.load(.nominalFrameRate)
+        let minimumFrameDuration = try await track.load(.minFrameDuration)
+        composition.frameDuration = minimumFrameDuration.isNumeric && minimumFrameDuration.seconds > 0
+            ? minimumFrameDuration
+            : CMTime(seconds: 1 / Double(nominal.isFinite && nominal > 0 ? nominal : 60),
+                     preferredTimescale: 60_000)
+        // Preserve all three characteristics of the actual file. Do not infer
+        // its primaries/matrix from the SDR/HDR category saved in the project.
+        VideoColorMetadata(formatDescriptions: descriptions).apply(to: composition)
 
         let instruction = AVMutableVideoCompositionInstruction()
         let duration = try await asset.load(.duration)
         instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
         let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
         layer.setTransform(
-            MontageComposer.fillTransform(size: naturalSize,
+            CropGeometry.fillTransform(size: naturalSize,
                                           transform: transform,
                                           into: target,
                                           cropToFill: cropToFill,
@@ -111,16 +128,17 @@ enum ClipReframer {
 
         guard let session = AVAssetExportSession(
             asset: asset, presetName: AVAssetExportPresetHEVCHighestQuality
-        ) else { return nil }
+        ) else { throw ClipReframerError.exportUnavailable }
         session.videoComposition = composition
 
         do {
+            try Task.checkCancellation()
             try await session.export(to: output, as: .mov)
+            try Task.checkCancellation()
         } catch {
-            // ÉCHEC SANS CONSÉQUENCE : l'appelant garde le fichier d'origine.
-            // Un clip au mauvais cadrage vaut mieux qu'un export perdu.
             try? FileManager.default.removeItem(at: output)
-            return nil
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            throw error
         }
         return output
     }

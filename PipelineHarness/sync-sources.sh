@@ -22,11 +22,14 @@ SOURCES=(
   "ClipFlow/Montage/MontagePlanner.swift"
   "ClipFlow/Core/TimeMath.swift"
   "ClipFlow/Montage/CropGeometry.swift"
+  "ClipFlow/Montage/MontageOutputFormat.swift"
+  "ClipFlow/Montage/ClipReframer.swift"
   "ClipFlow/Interpolation/FrameInterpolationEngine.swift"
   "ClipFlow/Interpolation/PassthroughRetimeEngine.swift"
   "ClipFlow/Interpolation/VideoToolboxFrameInterpolationEngine.swift"
   "ClipFlow/Interpolation/VideoToolboxFormatProbe.swift"
   "ClipFlow/Pipeline/VideoRenderPipeline.swift"
+  "ClipFlow/Pipeline/VideoColorMetadata.swift"
   "ClipFlow/Services/StorageManager.swift"
 )
 

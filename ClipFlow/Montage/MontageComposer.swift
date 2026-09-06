@@ -98,6 +98,7 @@ enum MontageComposer {
         var loadedTracks: [URL: (asset: AVURLAsset, track: AVAssetTrack,
                                  range: CMTimeRange, size: CGSize,
                                  transform: CGAffineTransform)] = [:]
+        var sourceColors: [VideoColorMetadata] = []
         var renderSize = CGSize.zero
         var outputSize = CGSize.zero
         var cursor = CMTime.zero
@@ -128,6 +129,8 @@ enum MontageComposer {
                 )
                 info = (asset, track, trackRange, naturalSize, transform)
                 loadedTracks[url] = info
+                sourceColors.append(VideoColorMetadata(
+                    formatDescriptions: try await track.load(.formatDescriptions)))
             }
 
             // TAILLE DE RENDU : 4K dans le format CHOISI, jamais celle du
@@ -252,25 +255,10 @@ enum MontageComposer {
         let videoComposition = AVMutableVideoComposition()
         videoComposition.instructions = [instruction]
         videoComposition.renderSize = renderSize
-        // AUCUN ESPACE FORCÉ ICI, et c'est un retour en arrière assumé.
-        //
-        // J'avais déclaré le Rec.709 quand tous les clips sont SDR, par hygiène,
-        // sans qu'aucune cause ne le justifie. Deux faits l'ont condamné :
-        //
-        // 1. Ces propriétés décrivent la SORTIE de la composition. L'exporteur
-        //    les consomme — il a un fichier à étiqueter et une conversion à
-        //    décider ; le lecteur, lui, les ignore et dessine depuis les
-        //    attachements des tampons sources. Code partagé, effet réservé à
-        //    l'export : exactement la forme du défaut de teinte recherché.
-        // 2. C'est le SEUL endroit du projet qui impose une matrice YCbCr, donc
-        //    le seul capable de faire pivoter une teinte. Or la colorimétrie
-        //    d'un rush est déduite de sa seule fonction de transfert : un
-        //    fichier à primaires ou matrice non standard est classé « sdr » puis
-        //    forcé en 709 — et une matrice 601 relue en 709 donne précisément
-        //    un voile chaud dans les tons moyens.
-        //
-        // La propagation depuis les pistes reste donc la règle, comme depuis
-        // toujours. On ne remplace pas une inconnue par une affirmation.
+        // Resolve the actual source tags, then let AVFoundation convert mixed
+        // clips into that output space before compositing. A bare SDR label is
+        // insufficient to determine either primaries or a YCbCr matrix.
+        VideoColorMetadata.compositionOutput(for: sourceColors).apply(to: videoComposition)
         // 60 i/s, demandé explicitement, avec la conséquence assumée : un clip
         // ralenti 0,5× depuis une source 60 i/s ne produit une image NOUVELLE
         // qu'une fois sur deux, et l'encodeur duplique l'autre. Le fichier est
@@ -314,34 +302,9 @@ enum MontageComposer {
                               into renderSize: CGSize,
                               cropToFill: Bool = true,
                               cropCenter: CGPoint = CropGeometry.centered) -> CGAffineTransform {
-        let oriented = size.applying(transform)
-        let orientedSize = CGSize(width: abs(oriented.width), height: abs(oriented.height))
-        guard orientedSize.width > 0, orientedSize.height > 0 else { return transform }
-
-        let scale = CropGeometry.scale(orientedSize: orientedSize,
-                                       renderSize: renderSize,
-                                       cropToFill: cropToFill)
-        // 1. Orientation native. 2. Recalage de l'origine (une rotation met
-        //    des coordonnées négatives). 3. Échelle. 4. Cadrage.
-        var result = transform
-        let bounds = CGRect(origin: .zero, size: size).applying(transform)
-        result = result.concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
-        result = result.concatenating(CGAffineTransform(scaleX: scale, y: scale))
-        let scaledSize = CGSize(width: orientedSize.width * scale,
-                                height: orientedSize.height * scale)
-        // CADRAGE APRÈS L'ÉCHELLE, et l'ordre n'est pas indifférent : glissé
-        // avant, le décalage serait multiplié par `scale` — jusqu'à trois fois
-        // et demie de trop — et l'erreur resterait invisible sur un montage
-        // 16:9 vers 16:9, où l'échelle vaut 1.
-        let safe = CropGeometry.clamp(cropCenter,
-                                      orientedSize: orientedSize,
-                                      renderSize: renderSize,
-                                      cropToFill: cropToFill)
-        result = result.concatenating(CGAffineTransform(
-            translationX: renderSize.width / 2 - safe.x * scaledSize.width,
-            y: renderSize.height / 2 - safe.y * scaledSize.height
-        ))
-        return result
+        CropGeometry.fillTransform(size: size, transform: transform,
+                                   into: renderSize, cropToFill: cropToFill,
+                                   cropCenter: cropCenter)
     }
 
     /// Exporte la composition en fichier .mov (HEVC, qualité maximale).
@@ -374,8 +337,11 @@ enum MontageComposer {
         do {
             try await session.export(to: outputURL, as: .mov)
         } catch {
+            try? FileManager.default.removeItem(at: outputURL)
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
             throw MontageComposerError.exportFailed(error.localizedDescription)
         }
+        try Task.checkCancellation()
         onProgress(1)
         return outputURL
     }
