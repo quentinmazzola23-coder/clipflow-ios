@@ -64,6 +64,7 @@ enum MontageSmoothing {
 
     /// Cadence de sortie du montage. Le lissage n'a de sens qu'en la visant.
     static let targetFPS = 60
+    static let cacheFilenamePrefix = "smooth-v2-"
 
     /// Longueur maximale lissée pour un clip, en secondes.
     ///
@@ -180,7 +181,8 @@ enum MontageSmoothing {
             // Le garder aurait été le pire des deux : même saccade, moins de
             // qualité, et plus jamais de nouvelle tentative puisque la présence
             // du fichier suffit à désactiver le lissage de ce clip.
-            guard !result.opticalFlowRejected else {
+            let excessiveCorrections = result.correctedFrames > max(4, result.frameCount * 15 / 100)
+            guard !result.opticalFlowRejected, !excessiveCorrections else {
                 try? FileManager.default.removeItem(at: result.outputURL)
                 report(Double(index + 1) / total)
                 continue
