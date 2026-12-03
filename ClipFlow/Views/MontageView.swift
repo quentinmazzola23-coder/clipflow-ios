@@ -1354,7 +1354,6 @@ struct MontageView: View {
                     sources: sources,
                     crops: crops,
                     musicURL: MusicStore.url(forMusicFilename: filename),
-                    overlays: resolvedOverlays, // dessinées par-dessus, pas incrustées ici
                     outputFormat: project.outputFormat,
                     cropToFill: project.cropToFillOutput
                 )
