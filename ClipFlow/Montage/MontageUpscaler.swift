@@ -362,6 +362,13 @@ enum MontageUpscaler {
         }
 
         try Task.checkCancellation()
+        guard writer.status == .writing else {
+            throw MontageUpscalerError.writerFailed(
+                writer.error?.localizedDescription ?? "session d'ecriture interrompue")
+        }
+        // Keep the source's presentation boundary. AAC packets can extend
+        // past the final edit even when the visible timeline ends earlier.
+        writer.endSession(atSourceTime: duration)
         await writer.finishWriting()
         try Task.checkCancellation()
         guard writer.status == .completed else {

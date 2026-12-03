@@ -216,8 +216,13 @@ struct UpscalerIntegrityTests {
         let track = try #require(try await result.loadTracks(withMediaType: .video).first)
         let outputColor = VideoColorMetadata(formatDescriptions: try await track.load(.formatDescriptions))
         #expect(outputColor == color)
+        // AVFoundation's first AAC encode can add priming and padding.
+        // Compare both files the app really produced, down to decoded samples.
+        let referenceAudio = try await measureAudio(clean)
         let audio = try await measureAudio(branded)
-        #expect(abs(audio.duration - totalDuration.seconds) < 0.03)
+        #expect(abs(audio.duration - referenceAudio.duration) < 1.0 / 48_000)
+        #expect(audio.sampleCount == referenceAudio.sampleCount)
+        #expect(abs(audio.rms - referenceAudio.rms) < 0.00001)
         #expect(audio.rms > 0.08)
         let verification = try await VideoRenderPipeline.verify(outputURL: branded)
         #expect(verification.frameCount == 48)
