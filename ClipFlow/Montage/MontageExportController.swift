@@ -144,82 +144,29 @@ final class MontageExportController {
                     if !accepted.isEmpty { onSmoothed?(accepted) }
                 }
 
-                // DEUX PASSES ou une seule ?
-                //
-                // Le suréchantillonnage ne vaut une seconde passe d'encodage
-                // que s'il y a vraiment un agrandissement à faire : sur un
-                // montage 4K qui sort en 4K sans recadrage, le facteur vaut 1
-                // et la passe ne ferait que réencoder, plus lentement, pour un
-                // résultat identique.
                 let factor = outputFormat.upscaleFactor(sourceOriented: sourceOriented,
                                                         cropToFill: cropToFill)
-                // GARDE-FOU HDR TENU ICI, et plus seulement dans la vue.
-                //
-                // L'agrandisseur travaille en 8 bits : un montage HLG ou PQ y
-                // perdrait sa plage dynamique. Le commentaire de ce fichier
-                // affirmait déjà que « le contrôleur renonce à la seconde
-                // passe » pour eux — c'était faux, la condition vivait dans
-                // l'écran de montage. Un second appelant, ou un remaniement de
-                // la vue, aurait suffi à la perdre en silence.
-                let twoPass = upscale && sourceOriented != .zero
+                let renderAtNativeSize = upscale && sourceOriented != .zero
                     && colorimetry == "sdr"
                     && factor >= MontageUpscaler.minimumUsefulFactor
 
                 let montage = try await MontageComposer.build(
                     plan: plan, sources: sources, crops: crops, musicURL: musicURL,
-                    // Les incrustations sont dessinées par la SECONDE passe,
-                    // à la définition finale : les laisser ici les ferait
-                    // agrandir avec l'image, donc flouter.
-                    overlays: twoPass ? [] : overlays,
                     outputFormat: outputFormat, cropToFill: cropToFill,
-                    renderAtNativeSize: twoPass,
-                    forExport: true
+                    renderAtNativeSize: renderAtNativeSize
                 )
-                try Task.checkCancellation()
-                // BARRE PARTAGÉE ENTRE LES PHASES RÉELLEMENT PRÉVUES.
-                //
-                // L'export compte jusqu'à trois étapes — lissage, composition,
-                // agrandissement — et chacune rapporte sa propre progression de
-                // 0 à 1. Sans ce partage, la barre repartirait de zéro à chaque
-                // étape, ou atteindrait 100 % avant la dernière.
                 let composeBase = smoothing.isEmpty ? 0 : Self.smoothingShare
-                let remaining = 1 - composeBase
-                let composeSpan = twoPass ? remaining / 2 : remaining
-                var fileURL = try await MontageComposer.export(
-                    montage, outputFilename: outputFilename
+                let fileURL = try await MontageComposer.export(
+                    montage, outputFilename: outputFilename, overlays: overlays
                 ) { value in
                     Task { @MainActor in
-                        self?.progress = composeBase + value * composeSpan
+                        self?.progress = composeBase + value * (1 - composeBase)
                     }
                 }
-                try Task.checkCancellation()
-
-                if twoPass {
-                    let upscaleBase = composeBase + composeSpan
-                    let upscaleSpan = 1 - upscaleBase
-                    // CIBLE PRISE SUR LA COMPOSITION, jamais recalculée : le
-                    // format qu'elle a réellement retenu est le seul qui
-                    // corresponde aux images qu'elle a produites.
-                    let target = montage.outputSize == .zero
-                        ? outputFormat.renderSize(sourceOriented: sourceOriented)
-                        : montage.outputSize
-                    let upscaled = try await MontageUpscaler.upscale(
-                        source: fileURL, to: target, overlays: overlays,
-                        frameRate: 60
-                    ) { value in
-                        Task { @MainActor in
-                            self?.progress = upscaleBase + value * upscaleSpan
-                        }
-                    }
-                    // Le fichier natif a joué son rôle : il ne sert plus qu'à
-                    // occuper de la place.
-                    try? FileManager.default.removeItem(at: fileURL)
-                    fileURL = upscaled
-                }
+                defer { try? FileManager.default.removeItem(at: fileURL) }
                 try Task.checkCancellation()
                 _ = try await PhotoExportService.saveToPhotos(fileURL: fileURL,
                                                              projectName: albumName)
-                try? FileManager.default.removeItem(at: fileURL)
                 // ANNULATION RESPECTÉE JUSQU'AU BOUT. L'écriture dans Photos
                 // dure des dizaines de secondes sur un montage long, barre à
                 // 100 % : c'est précisément là qu'on croit à un blocage et

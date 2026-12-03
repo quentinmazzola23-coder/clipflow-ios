@@ -201,6 +201,11 @@ enum MontageUpscaler {
         contextOptions[.workingColorSpace] = sourceColorSpace
         contextOptions[.outputColorSpace] = sourceColorSpace
         let context = CIContext(options: contextOptions)
+        // AVAssetReader delivers wide-color RGB for SDR. Tell Core Image how
+        // to interpret those samples even when the RGB buffer lacks an ICC
+        // attachment. For HDR, retain the decoder's YCbCr attachments.
+        let imageOptions: [CIImageOption: Any] = sourceColor.isHDR
+            ? [.toneMapHDRtoSDR: false] : [.colorSpace: sourceColorSpace]
         let overlayCache = OverlayImageCache(overlays: overlays, size: targetSize)
         let total = max(duration.seconds, 0.001)
 
@@ -240,7 +245,7 @@ enum MontageUpscaler {
                                 }
                                 let time = CMSampleBufferGetPresentationTimeStamp(sample)
 
-                                var image = CIImage(cvPixelBuffer: buffer)
+                                var image = CIImage(cvPixelBuffer: buffer, options: imageOptions)
                                 // LANCZOS : le filtre d'agrandissement, et la seule
                                 // raison d'être de cette passe.
                                 let source = image.extent
@@ -448,7 +453,8 @@ private final class UpscaleState: @unchecked Sendable {
 private final class OverlayImageCache {
     private let overlays: [ResolvedOverlay]
     private let size: CGSize
-    private var cache: [String: CIImage?] = [:]
+    private var cachedLayers: [Int] = []
+    private var cachedImage: CIImage?
 
     init(overlays: [ResolvedOverlay], size: CGSize) {
         self.overlays = overlays.sorted { $0.stackOrder < $1.stackOrder }
@@ -461,12 +467,14 @@ private final class OverlayImageCache {
             let end = start + overlay.duration.seconds
             return seconds >= start - 0.001 && seconds <= end + 0.001
         }
-        guard !visible.isEmpty else { return nil }
-        let key = visible.map { String($0.stackOrder) }.joined(separator: ",")
-        if let cached = cache[key] { return cached }
-        let rendered = render(visible)
-        cache[key] = rendered
-        return rendered
+        let stack = visible.map(\.stackOrder)
+        if stack != cachedLayers {
+            cachedLayers = stack
+            cachedImage = visible.isEmpty ? nil : render(visible)
+        }
+        // Keep only the current canvas. Long montages can have many
+        // overlay windows, and each 4K canvas is large.
+        return cachedImage
     }
 
     private func render(_ visible: [ResolvedOverlay]) -> CIImage? {
@@ -497,6 +505,7 @@ private final class OverlayImageCache {
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
         format.opaque = false
+        format.preferredRange = .standard
         let uiImage = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             parent.render(in: ctx.cgContext)
         }

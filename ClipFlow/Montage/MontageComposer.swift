@@ -72,11 +72,9 @@ enum MontageComposer {
                       sources: [Int: URL],
                       crops: [Int: CGPoint] = [:],
                       musicURL: URL,
-                      overlays: [ResolvedOverlay] = [],
                       outputFormat: MontageOutputFormat = .auto,
                       cropToFill: Bool = true,
-                      renderAtNativeSize: Bool = false,
-                      forExport: Bool = false) async throws -> MontageComposition {
+                      renderAtNativeSize: Bool = false) async throws -> MontageComposition {
         guard !plan.placements.isEmpty else { throw MontageComposerError.emptyPlan }
 
         let composition = AVMutableComposition()
@@ -267,20 +265,6 @@ enum MontageComposer {
         // passages non ralentis y gagnent réellement.
         videoComposition.frameDuration = CMTime(value: 1, timescale: 60)
 
-        // INCRUSTATIONS — UNIQUEMENT sur le chemin d'EXPORT.
-        //
-        // `AVVideoCompositionCoreAnimationTool` est documenté par Apple comme
-        // un outil de rendu HORS LIGNE. Attaché à la composition d'un
-        // AVPlayerItem, il est au mieux ignoré (aperçu sans incrustation), au
-        // pire il invalide l'élément et le lecteur reste noir. L'aperçu
-        // dessine donc ses incrustations en SwiftUI par-dessus le lecteur
-        // (voir OverlayPreviewLayer), avec la même géométrie fractionnaire.
-        if forExport {
-            OverlayRenderer.attach(overlays, to: videoComposition,
-                                   renderSize: renderSize,
-                                   totalDuration: plan.totalDuration)
-        }
-
         return MontageComposition(composition: composition,
                                   videoComposition: videoComposition,
                                   renderSize: renderSize,
@@ -307,14 +291,52 @@ enum MontageComposer {
                                    cropCenter: cropCenter)
     }
 
-    /// Exporte la composition en fichier .mov (HEVC, qualité maximale).
-    /// `onProgress` est appelé régulièrement avec 0…1.
+    /// Compose the background in its video color space before adding graphics.
+    /// Core Image then composites the transparent graphics at the final size.
     static func export(_ montage: MontageComposition,
                        outputFilename: String,
+                       overlays: [ResolvedOverlay] = [],
                        onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL {
-        let outputURL = StorageManager.exportsDirectory.appendingPathComponent(outputFilename)
-        try? FileManager.default.removeItem(at: outputURL)
+        let directory = StorageManager.exportsDirectory
+        let output = directory.appendingPathComponent(outputFilename)
+        let needsFinishing = !overlays.isEmpty || montage.renderSize != montage.outputSize
+        let compositionURL = needsFinishing
+            ? directory.appendingPathComponent("montage-base-\(UUID().uuidString).mov")
+            : output
+        try? FileManager.default.removeItem(at: compositionURL)
 
+        var published = false
+        defer {
+            if needsFinishing || !published {
+                try? FileManager.default.removeItem(at: compositionURL)
+            }
+        }
+        try await exportComposition(montage, to: compositionURL) { progress in
+            onProgress(needsFinishing ? min(progress, 0.99) * 0.5 : min(progress, 0.99))
+        }
+        try Task.checkCancellation()
+
+        if needsFinishing {
+            let frameRate = Int32((1 / montage.videoComposition.frameDuration.seconds).rounded())
+            let finished = try await MontageUpscaler.upscale(
+                source: compositionURL, to: montage.outputSize, overlays: overlays,
+                frameRate: frameRate
+            ) { progress in
+                onProgress(0.5 + min(progress, 0.99) * 0.5)
+            }
+            defer { try? FileManager.default.removeItem(at: finished) }
+            try Task.checkCancellation()
+            try? FileManager.default.removeItem(at: output)
+            try FileManager.default.moveItem(at: finished, to: output)
+        }
+
+        published = true
+        onProgress(1)
+        return output
+    }
+
+    private static func exportComposition(_ montage: MontageComposition, to outputURL: URL,
+                                          onProgress: @escaping @Sendable (Double) -> Void) async throws {
         guard let session = AVAssetExportSession(
             asset: montage.composition,
             presetName: AVAssetExportPresetHEVCHighestQuality
@@ -337,12 +359,9 @@ enum MontageComposer {
         do {
             try await session.export(to: outputURL, as: .mov)
         } catch {
-            try? FileManager.default.removeItem(at: outputURL)
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             throw MontageComposerError.exportFailed(error.localizedDescription)
         }
         try Task.checkCancellation()
-        onProgress(1)
-        return outputURL
     }
 }
