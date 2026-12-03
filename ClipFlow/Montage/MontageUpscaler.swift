@@ -68,8 +68,9 @@ enum MontageUpscaler {
             throw MontageUpscalerError.noVideoTrack
         }
         let duration = try await asset.load(.duration)
-        let sourceColor = VideoColorMetadata(
-            formatDescriptions: try await videoTrack.load(.formatDescriptions))
+        let formatDescriptions = try await videoTrack.load(.formatDescriptions)
+        let sourceColor = VideoColorMetadata(formatDescriptions: formatDescriptions)
+        let ambientEnvironment = VideoColorMetadata.ambientViewingEnvironment(in: formatDescriptions)
         guard let sourceColorSpace = sourceColor.colorSpace else {
             throw MontageUpscalerError.readerFailed("espace colorimétrique non pris en charge")
         }
@@ -134,6 +135,13 @@ enum MontageUpscaler {
         ]
         if sourceColor.isHDR {
             compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
+            if sourceColor.transferFunction == AVVideoTransferFunction_ITU_R_2100_HLG,
+               ambientEnvironment != nil {
+                // Scaling and overlays change the pixels used for Dolby Vision metadata.
+                compression[kVTCompressionPropertyKey_HDRMetadataInsertionMode as String] =
+                    kVTHDRMetadataInsertionMode_Auto as String
+                compression[kVTCompressionPropertyKey_PreserveDynamicHDRMetadata as String] = false
+            }
         }
         let videoInput = AVAssetWriterInput(
             mediaType: .video,
@@ -285,6 +293,10 @@ enum MontageUpscaler {
                                 context.render(image, to: outBuffer,
                                                bounds: CGRect(origin: .zero, size: targetSize),
                                                colorSpace: sourceColorSpace)
+                                if sourceColor.isHDR {
+                                    VideoColorMetadata.copyAmbientViewingEnvironment(
+                                        from: buffer, to: outBuffer, fallback: ambientEnvironment)
+                                }
                                 guard adaptor.append(outBuffer, withPresentationTime: time) else {
                                     reader.cancelReading()
                                     state.finish(cont, throwing: MontageUpscalerError.writerFailed(

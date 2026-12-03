@@ -281,8 +281,11 @@ final class VideoRenderPipeline {
     /// artefacts au lieu de les supprimer — ce que l'ancien comptage
     /// interprétait à tort comme une réparation.
     static func render(job: RenderJob,
+                       makeEngine: @Sendable (Int, Int) -> FrameInterpolationEngine? = {
+                           InterpolationEngineFactory.bestEngine(width: $0, height: $1)
+                       },
                        onProgress: @escaping @Sendable (Double) -> Void) async throws -> RenderResult {
-        var result = try await renderPass(job: job, onProgress: onProgress)
+        var result = try await renderPass(job: job, makeEngine: makeEngine, onProgress: onProgress)
         // Le repli total n'a de sens que si des pixels ont pu être INVENTÉS.
         // Sans interpolation — moteur rapide demandé, ou source HDR rendue
         // sans flux optique — refaire la passe donnerait le même fichier au
@@ -298,7 +301,7 @@ final class VideoRenderPipeline {
         let rejected = result.artifactFrames.count
         var safeJob = job
         safeJob.forceFastEngine = true
-        result = try await renderPass(job: safeJob, onProgress: onProgress)
+        result = try await renderPass(job: safeJob, makeEngine: makeEngine, onProgress: onProgress)
         result.opticalFlowRejected = true
         result.rejectedArtifactFrames = rejected
         // Une anomalie SUBSISTANT sans flux optique vient de la source
@@ -309,6 +312,7 @@ final class VideoRenderPipeline {
 
     /// Une passe de rendu, de bout en bout.
     private static func renderPass(job: RenderJob,
+                                   makeEngine: @Sendable (Int, Int) -> FrameInterpolationEngine?,
                                    onProgress: @escaping @Sendable (Double) -> Void) async throws -> RenderResult {
         let signpostID = OSSignpostID(log: signpostLog)
         os_signpost(.begin, log: signpostLog, name: "RenderPassage", signpostID: signpostID)
@@ -340,6 +344,8 @@ final class VideoRenderPipeline {
         let color = RenderColorProfile.resolve(colorimetry: job.colorimetry,
                                                requestedCodec: job.codec,
                                                formatDescriptions: formatDescriptions)
+        let ambientEnvironment = color.isHDR
+            ? VideoColorMetadata.ambientViewingEnvironment(in: formatDescriptions) : nil
 
         // HDR ⇒ AUCUNE interpolation, et c'est délibéré.
         //
@@ -391,7 +397,7 @@ final class VideoRenderPipeline {
             // l'état temporel du clip N — contenu totalement différent. Le gain
             // (quelques centaines de ms) ne vaut pas une image fausse en tête
             // de clip.
-            guard let fresh = InterpolationEngineFactory.bestEngine(width: encodeWidth, height: encodeHeight) else {
+            guard let fresh = makeEngine(encodeWidth, encodeHeight) else {
                 return nil
             }
             return Task {
@@ -610,6 +616,11 @@ final class VideoRenderPipeline {
                         expected.seconds, pts.seconds
                     ))
                 }
+                if let ambientEnvironment,
+                   CVBufferCopyAttachment(imageBuffer, kCVImageBufferAmbientViewingEnvironmentKey, nil) == nil {
+                    VideoColorMetadata.copyAmbientViewingEnvironment(
+                        from: imageBuffer, to: imageBuffer, fallback: ambientEnvironment)
+                }
                 previousBuffer = currentBuffer
                 currentBuffer = imageBuffer
                 sourceIndex += 1
@@ -661,8 +672,8 @@ final class VideoRenderPipeline {
             /// dans flushPending verrouillait l'adresse de base de buffers que
             /// VideoToolbox lisait déjà comme sources du groupe SUIVANT
             /// (group_k.next EST group_{k+1}.prev).
-            let tilesPrev: [Double]?
-            let tilesNext: [Double]?
+            let previousColor: BGRATiles?
+            let nextColor: BGRATiles?
             let phases: [Float]
             let produced: [CVPixelBuffer]
         }
@@ -690,17 +701,21 @@ final class VideoRenderPipeline {
                 // Signatures pré-calculées : verrouiller ici l'adresse de base
                 // des sources reviendrait à lire des buffers que le moteur
                 // utilise déjà pour le groupe suivant.
-                let tilesPrev = group.tilesPrev
-                let tilesNext = group.tilesNext
+                let previousColor = group.previousColor
+                let nextColor = group.nextColor
                 var groupRejected = false
                 for (phaseIndex, buffer) in group.produced.enumerated() {
                     var outputBuffer = buffer
-                    if let tp = tilesPrev, let tn = tilesNext,
-                       let tb = Self.tileLuma(of: buffer),
-                       tp.count == tb.count, tn.count == tb.count {
-                        let worstOvershoot = Self.envelopeOvershoot(previous: tp, next: tn, candidate: tb)
+                    if let previous = previousColor, let next = nextColor,
+                       let candidate = Self.bgraTiles(of: buffer) {
+                        let worstOvershoot = Self.envelopeOvershoot(
+                            previous: previous.luma, next: next.luma, candidate: candidate.luma)
                         maxLumaDeviation = max(maxLumaDeviation, worstOvershoot)
-                        if worstOvershoot > Self.envelopeRejectThreshold {
+                        if Self.hasColorCast(previous: previous, next: next, candidate: candidate) {
+                            // A persistent cast must never bypass the correction budget.
+                            outputBuffer = group.phases[phaseIndex] < 0.5 ? group.prev : group.next
+                            correctedCount += 1
+                        } else if worstOvershoot > Self.envelopeRejectThreshold {
                             groupRejected = true
                             if Self.failsafeShouldReplace(
                                 correctedSoFar: correctedCount,
@@ -804,7 +819,7 @@ final class VideoRenderPipeline {
                 let produced = try await producedNow
                 pendingGroup = PendingInterpolation(
                     prev: prev, next: next,
-                    tilesPrev: Self.tileLuma(of: prev), tilesNext: Self.tileLuma(of: next),
+                    previousColor: Self.bgraTiles(of: prev), nextColor: Self.bgraTiles(of: next),
                     phases: groupPhases, produced: produced
                 )
                 entryIndex = lookahead
@@ -962,7 +977,7 @@ final class VideoRenderPipeline {
     static func tileLuma(of buffer: CVPixelBuffer) -> [Double]? {
         let format = CVPixelBufferGetPixelFormatType(buffer)
         if format == kCVPixelFormatType_32BGRA {
-            return tileLumaBGRA(of: buffer)
+            return bgraTiles(of: buffer)?.luma
         }
         let is8Bit = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -1012,7 +1027,32 @@ final class VideoRenderPipeline {
     }
 
     /// Grille 4×4 de luminance pour un buffer BGRA (octets B,G,R,A).
-    private static func tileLumaBGRA(of buffer: CVPixelBuffer) -> [Double]? {
+    private struct BGRATiles {
+        var luma: [Double]
+        var redMinusGreen: [Double]
+        var blueMinusGreen: [Double]
+    }
+
+    private static func hasColorCast(previous: BGRATiles, next: BGRATiles, candidate: BGRATiles) -> Bool {
+        func shifted(_ before: [Double], _ after: [Double], _ sampled: [Double]) -> Bool {
+            let margin = 12.0
+            var above = 0
+            var below = 0
+            for index in sampled.indices {
+                if sampled[index] > max(before[index], after[index]) + margin { above += 1 }
+                if sampled[index] < min(before[index], after[index]) - margin { below += 1 }
+            }
+            // Require agreement across most of the picture so a colored
+            // object moving across part of the frame doesn't trigger a repair.
+            return max(above, below) * 4 >= sampled.count * 3
+        }
+
+        return shifted(previous.redMinusGreen, next.redMinusGreen, candidate.redMinusGreen)
+            || shifted(previous.blueMinusGreen, next.blueMinusGreen, candidate.blueMinusGreen)
+    }
+
+    private static func bgraTiles(of buffer: CVPixelBuffer) -> BGRATiles? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
@@ -1027,6 +1067,8 @@ final class VideoRenderPipeline {
         let stepX = max(width / 64, 1)
         let stepY = max(height / 64, 1)
         let pointer = base.assumingMemoryBound(to: UInt8.self)
+        var redMinusGreen = [Double](repeating: 0, count: grid * grid)
+        var blueMinusGreen = redMinusGreen
 
         var y = 0
         while y < height {
@@ -1036,15 +1078,19 @@ final class VideoRenderPipeline {
             while x < width {
                 let tileIndex = tileY * grid + min(x * grid / width, grid - 1)
                 let pixel = row + x * 4
-                let luma = 0.114 * Double(pixel[0]) + 0.587 * Double(pixel[1]) + 0.299 * Double(pixel[2])
-                totals[tileIndex] += luma
+                let (blue, green, red) = (Double(pixel[0]), Double(pixel[1]), Double(pixel[2]))
+                totals[tileIndex] += 0.114 * blue + 0.587 * green + 0.299 * red
+                redMinusGreen[tileIndex] += red - green
+                blueMinusGreen[tileIndex] += blue - green
                 counts[tileIndex] += 1
                 x += stepX
             }
             y += stepY
         }
         guard counts.allSatisfy({ $0 > 0 }) else { return nil }
-        return zip(totals, counts).map { $0 / Double($1) }
+        return BGRATiles(luma: zip(totals, counts).map { $0 / Double($1) },
+                         redMinusGreen: zip(redMinusGreen, counts).map { $0 / Double($1) },
+                         blueMinusGreen: zip(blueMinusGreen, counts).map { $0 / Double($1) })
     }
 
     /// Luminance moyenne globale — conservée pour les tests et le diagnostic.

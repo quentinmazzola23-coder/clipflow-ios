@@ -83,6 +83,24 @@ struct VideoColorMetadata: Equatable, Sendable {
         return .rec709
     }
 
+    /// Apple camera HDR stores its viewing conditions in the track's amve atom.
+    static func ambientViewingEnvironment(in descriptions: [CMFormatDescription]) -> Data? {
+        guard let description = descriptions.first else { return nil }
+        return CMFormatDescriptionGetExtension(
+            description, extensionKey: kCMFormatDescriptionExtension_AmbientViewingEnvironment
+        ) as? Data
+    }
+
+    static func copyAmbientViewingEnvironment(from source: CVPixelBuffer, to destination: CVPixelBuffer,
+                                              fallback: Data?) {
+        let key = kCVImageBufferAmbientViewingEnvironmentKey
+        if let value = CVBufferCopyAttachment(source, key, nil) as? Data ?? fallback {
+            CVBufferSetAttachment(destination, key, value as CFData, .shouldPropagate)
+        } else if source !== destination {
+            CVBufferRemoveAttachment(destination, key)
+        }
+    }
+
     var colorSpace: CGColorSpace? {
         let attachments: [CFString: Any] = [
             kCVImageBufferColorPrimariesKey: primaries,
