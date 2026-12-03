@@ -3,6 +3,7 @@ import Foundation
 import AVFoundation
 import CoreVideo
 import VideoToolbox
+import UIKit
 @testable import ClipFlow
 
 /// Exercise the real second export pass, including Core Image and HEVC. A
@@ -90,7 +91,7 @@ struct UpscalerIntegrityTests {
         return url
     }
 
-    private func patches(_ url: URL) async throws -> [(Double, Double, Double)] {
+    private func patches(_ url: URL, yFraction: Double = 0.5) async throws -> [(Double, Double, Double)] {
         let asset = AVURLAsset(url: url)
         let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
         let reader = try AVAssetReader(asset: asset)
@@ -110,7 +111,7 @@ struct UpscalerIntegrityTests {
         let uvBase = try #require(CVPixelBufferGetBaseAddressOfPlane(buffer, 1))
         let yStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
         let uvStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
-        let centerY = CVPixelBufferGetHeight(buffer) / 2
+        let centerY = Int(Double(CVPixelBufferGetHeight(buffer)) * yFraction)
         return [1, 3, 5].map { sixths in
             let centerX = CVPixelBufferGetWidth(buffer) * sixths / 6
             var luma = 0.0, cb = 0.0, cr = 0.0
@@ -150,6 +151,76 @@ struct UpscalerIntegrityTests {
             #expect(abs(actual.1 - original.1) < 12, "Upscale changed Cb for \(label)")
             #expect(abs(actual.2 - original.2) < 12, "Upscale changed Cr for \(label)")
         }
+    }
+
+    @Test("The full montage keeps the clip colors outside the logo",
+          .timeLimit(.minutes(3)), arguments: ["sdr", "hlg"])
+    func montageLogoPreservesBackground(label: String) async throws {
+        let color = RenderColorProfile.resolve(colorimetry: label, requestedCodec: "hevc").metadata
+        let source = try await makeSource(color: color)
+        let temporary = FileManager.default.temporaryDirectory
+        let token = UUID().uuidString
+        let music = temporary.appendingPathComponent("montage-music-\(token).m4a")
+        let logo = temporary.appendingPathComponent("montage-logo-\(token).png")
+        defer {
+            for file in [source, music, logo] { try? FileManager.default.removeItem(at: file) }
+        }
+        try makeMusic(at: music, duration: 1)
+        let logoImage = UIGraphicsImageRenderer(size: CGSize(width: 60, height: 24)).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 60, height: 24))
+        }
+        try #require(logoImage.pngData()).write(to: logo)
+
+        let clipDuration = CMTime(value: 2, timescale: 5)
+        let totalDuration = CMTimeMultiply(clipDuration, multiplier: 2)
+        let clip = CMTimeRange(start: .zero, duration: clipDuration)
+        let plan = MontagePlan(placements: [
+            MontagePlacement(clipID: 0, slotIndex: 0, sourceRange: clip,
+                             timelineStart: .zero, timelineDuration: clipDuration, section: .verse),
+            MontagePlacement(clipID: 1, slotIndex: 1, sourceRange: clip,
+                             timelineStart: clipDuration, timelineDuration: clipDuration, section: .verse),
+        ], skippedClipIDs: [], totalDuration: totalDuration, musicStart: .zero)
+        var montage = try await MontageComposer.build(
+            plan: plan, sources: [0: source, 1: source], musicURL: music,
+            outputFormat: .landscape, renderAtNativeSize: true)
+        // Keep the fixture small and exercise the logo path at matching size.
+        montage.outputSize = montage.renderSize
+        let overlay = ResolvedOverlay(
+            kind: .image, text: "", imageURL: logo,
+            centerX: 1.0 / 6, centerY: 0.25, opacity: 1, relativeWidth: 0.18,
+            start: .zero, duration: totalDuration, stackOrder: 0)
+        let clean = try await MontageComposer.export(
+            montage, outputFilename: "montage-clean-\(token).mov") { _ in }
+        defer { try? FileManager.default.removeItem(at: clean) }
+        let branded = try await MontageComposer.export(
+            montage, outputFilename: "montage-branded-\(token).mov", overlays: [overlay]) { _ in }
+        defer { try? FileManager.default.removeItem(at: branded) }
+
+        let sourceColors = try await patches(source)
+        let plainColors = try await patches(clean)
+        let brandedColors = try await patches(branded)
+        for ((original, plain), withLogo) in zip(zip(sourceColors, plainColors), brandedColors) {
+            #expect(abs(plain.0 - original.0) < 24)
+            #expect(abs(plain.1 - original.1) < 16)
+            #expect(abs(plain.2 - original.2) < 16)
+            #expect(abs(withLogo.0 - plain.0) < 20)
+            #expect(abs(withLogo.1 - plain.1) < 12)
+            #expect(abs(withLogo.2 - plain.2) < 12, "The overlay increased the red component")
+        }
+        let logoPixel = try await patches(branded, yFraction: 0.25)[0]
+        let samePixel = try await patches(clean, yFraction: 0.25)[0]
+        #expect(logoPixel.0 > samePixel.0 + 60, "The overlay is visible in the output")
+
+        let result = AVURLAsset(url: branded)
+        let track = try #require(try await result.loadTracks(withMediaType: .video).first)
+        let outputColor = VideoColorMetadata(formatDescriptions: try await track.load(.formatDescriptions))
+        #expect(outputColor == color)
+        let audio = try await measureAudio(branded)
+        #expect(abs(audio.duration - totalDuration.seconds) < 0.03)
+        #expect(audio.rms > 0.08)
+        let verification = try await VideoRenderPipeline.verify(outputURL: branded)
+        #expect(verification.frameCount == 48)
     }
 
     @Test func cancelledUpscaleDoesNotCreateAnOutput() async throws {
