@@ -17,6 +17,48 @@ struct ExportIntegrityTests {
         var b: Double
     }
 
+    /// Simulates an interpolation engine that warms the whole frame while
+    /// leaving its luminance nearly unchanged.
+    private final class RedCastEngine: FrameInterpolationEngine {
+        let displayName = "Injected red cast"
+        let sourcePixelBufferAttributes: [String: Any]? = nil
+
+        func startSession(width: Int, height: Int) async throws {}
+        func endSession() {}
+
+        func interpolate(previous: CVPixelBuffer, previousPTS: CMTime,
+                         next: CVPixelBuffer, nextPTS: CMTime,
+                         phases: [Float]) async throws -> [CVPixelBuffer] {
+            let width = CVPixelBufferGetWidth(previous)
+            let height = CVPixelBufferGetHeight(previous)
+            CVPixelBufferLockBaseAddress(previous, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(previous, .readOnly) }
+            let source = try #require(CVPixelBufferGetBaseAddress(previous)?.assumingMemoryBound(to: UInt8.self))
+            let sourceStride = CVPixelBufferGetBytesPerRow(previous)
+            return try phases.map { _ in
+                var pixelBuffer: CVPixelBuffer?
+                let status = CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &pixelBuffer)
+                #expect(status == kCVReturnSuccess)
+                let buffer = try #require(pixelBuffer)
+                CVPixelBufferLockBaseAddress(buffer, [])
+                defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+                let destination = try #require(CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self))
+                let stride = CVPixelBufferGetBytesPerRow(buffer)
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let input = source + y * sourceStride + x * 4
+                        let output = destination + y * stride + x * 4
+                        output[0] = input[0]
+                        output[1] = UInt8(clamping: Int(input[1]) - 24)
+                        output[2] = UInt8(clamping: Int(input[2]) + 47)
+                        output[3] = 255
+                    }
+                }
+                return buffer
+            }
+        }
+    }
+
     private let colors: [(UInt8, UInt8, UInt8)] = [
         (190, 65, 40), (115, 115, 115), (40, 75, 195),
     ]
@@ -30,7 +72,8 @@ struct ExportIntegrityTests {
     /// measurable. The neutral center reveals a warm cast independently of
     /// any expected chroma change caused by reframing a real-world image.
     private func makeClip(rotation: Int = 0, frameCount: Int = 18,
-                          colorMetadata: VideoColorMetadata = .rec709) async throws -> URL {
+                          colorMetadata: VideoColorMetadata = .rec709,
+                          ambientEnvironment: Data? = nil) async throws -> URL {
         let size = CGSize(width: 640, height: 360)
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("crop-integrity-\(UUID().uuidString).mov")
@@ -87,6 +130,10 @@ struct ExportIntegrityTests {
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &optionalBuffer)
             guard let buffer = optionalBuffer else { throw failure("Test buffer allocation failed") }
             colorMetadata.apply(to: buffer)
+            if let ambientEnvironment {
+                CVBufferSetAttachment(buffer, kCVImageBufferAmbientViewingEnvironmentKey,
+                                      ambientEnvironment as CFData, .shouldPropagate)
+            }
             CVPixelBufferLockBaseAddress(buffer, [])
             let stride = CVPixelBufferGetBytesPerRow(buffer)
             if colorMetadata.isHDR {
@@ -129,7 +176,7 @@ struct ExportIntegrityTests {
         return url
     }
 
-    private func sampleColor(_ url: URL, xFraction: Double = 0.5) async throws -> RGB {
+    private func sampleColor(_ url: URL, xFraction: Double = 0.5, frame: Int = 0) async throws -> RGB {
         let asset = AVURLAsset(url: url)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw failure("Missing output video")
@@ -139,11 +186,15 @@ struct ExportIntegrityTests {
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
         ])
         reader.add(output)
-        guard reader.startReading(), let sample = output.copyNextSampleBuffer(),
-              let buffer = CMSampleBufferGetImageBuffer(sample) else {
-            throw reader.error ?? failure("Could not decode first output frame")
-        }
+        guard reader.startReading() else { throw reader.error ?? failure("Could not start decoding") }
         defer { reader.cancelReading() }
+        for _ in 0..<frame {
+            guard output.copyNextSampleBuffer() != nil else { throw failure("Missing test frame") }
+        }
+        guard let sample = output.copyNextSampleBuffer(),
+              let buffer = CMSampleBufferGetImageBuffer(sample) else {
+            throw reader.error ?? failure("Could not decode output frame")
+        }
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self) else {
@@ -198,6 +249,29 @@ struct ExportIntegrityTests {
             let aspect = oriented.width / oriented.height
             #expect(abs(aspect - (sideways ? 16.0 / 9.0 : 9.0 / 16.0)) < 0.01)
             #expect(abs(rate - 60) < 0.1)
+        }
+    }
+
+    @Test("Sustained red casts are removed before encoding even after the correction budget")
+    func persistentRedCastDoesNotReachExport() async throws {
+        let source = try await makeClip()
+        defer { try? FileManager.default.removeItem(at: source) }
+        let job = RenderJob(
+            sourceURL: source,
+            sourceRange: CMTimeRange(start: .zero, duration: CMTime(value: 9, timescale: 60)),
+            finalDuration: ExactDuration(centiseconds: 30), speed: .half, fps: 60,
+            codec: "h264", outputFilename: "red-cast-\(UUID().uuidString).mov", colorimetry: "sdr")
+        let result = try await VideoRenderPipeline.render(job: job, makeEngine: { _, _ in RedCastEngine() }) { _ in }
+        defer { try? FileManager.default.removeItem(at: result.outputURL) }
+        #expect(result.engineName == "Injected red cast")
+        #expect(result.correctedFrames > 4)
+        #expect(result.frameCount == 18)
+        let reference = try await sampleColor(source)
+        for frame in 0..<result.frameCount {
+            let output = try await sampleColor(result.outputURL, frame: frame)
+            #expect(abs(output.r - reference.r) < 8, "Unexpected red shift in frame \(frame)")
+            #expect(abs(output.g - reference.g) < 8)
+            #expect(abs(output.b - reference.b) < 8)
         }
     }
 
@@ -260,9 +334,16 @@ struct ExportIntegrityTests {
         let hlg = VideoColorMetadata(primaries: AVVideoColorPrimaries_ITU_R_2020,
                                     transferFunction: AVVideoTransferFunction_ITU_R_2100_HLG,
                                     yCbCrMatrix: AVVideoYCbCrMatrix_ITU_R_2020)
-        let source = try await makeClip(colorMetadata: hlg)
+        // 314 lux and D65 chromaticity, the nominal environment on iPhone HDR.
+        let ambientEnvironment = Data([0x00, 0x2F, 0xE9, 0xA0, 0x3D, 0x13, 0x40, 0x42])
+        let source = try await makeClip(colorMetadata: hlg, ambientEnvironment: ambientEnvironment)
         defer { try? FileManager.default.removeItem(at: source) }
         let sourceMetadata = try await metadata(source)
+        let sourceAsset = AVURLAsset(url: source)
+        let sourceTrack = try #require(try await sourceAsset.loadTracks(withMediaType: .video).first)
+        let sourceEnvironment = VideoColorMetadata.ambientViewingEnvironment(
+            in: try await sourceTrack.load(.formatDescriptions))
+        #expect(sourceEnvironment == ambientEnvironment)
         #expect(sourceMetadata == hlg)
         let job = RenderJob(
             sourceURL: source,
@@ -275,6 +356,11 @@ struct ExportIntegrityTests {
         #expect(result.codec == "hevc")
         let renderedMetadata = try await metadata(result.outputURL)
         #expect(renderedMetadata == hlg)
+        let renderedAsset = AVURLAsset(url: result.outputURL)
+        let outputTrack = try #require(try await renderedAsset.loadTracks(withMediaType: .video).first)
+        let renderedEnvironment = VideoColorMetadata.ambientViewingEnvironment(
+            in: try await outputTrack.load(.formatDescriptions))
+        #expect(renderedEnvironment == sourceEnvironment)
         let cropped = try await ClipReframer.reframe(source: result.outputURL,
             outputFormat: .portrait, cropToFill: true, cropCenter: CropGeometry.centered)
         let output = try #require(cropped)
