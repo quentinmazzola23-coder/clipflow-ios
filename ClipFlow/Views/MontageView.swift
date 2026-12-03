@@ -1190,6 +1190,7 @@ struct MontageView: View {
             let mayNeedSmoothing: Bool
             if passage.durationChoice == .automatic,
                let smoothedPath = passage.smoothedRangeRelativePath,
+               smoothedPath.hasPrefix(MontageSmoothing.cacheFilenamePrefix),
                FileManager.default.fileExists(
                    atPath: StorageManager.url(forCachedRangeRelativePath: smoothedPath).path) {
                 url = StorageManager.url(forCachedRangeRelativePath: smoothedPath)
@@ -1263,7 +1264,7 @@ struct MontageView: View {
                     sourceRange: CMTimeRange(start: entry, duration: span),
                     finalDuration: ExactDuration(centiseconds: centiseconds),
                     colorimetry: passage.colorimetry,
-                    filename: "smooth-" + UUID().uuidString + ".mov"
+                    filename: MontageSmoothing.cacheFilenamePrefix + UUID().uuidString + ".mov"
                 )
             }
         }
