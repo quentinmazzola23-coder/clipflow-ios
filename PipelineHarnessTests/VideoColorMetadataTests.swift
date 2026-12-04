@@ -105,6 +105,21 @@ struct VideoColorMetadataTests {
         #expect(composition.colorYCbCrMatrix == p3.yCbCrMatrix)
     }
 
+    @Test func compositionReadsAllDescriptionsBeforeChoosingAProfile() throws {
+        let sdr = try description(.rec709)
+        let hlg = try description(RenderColorProfile.resolve(colorimetry: "hlg", requestedCodec: "hevc").metadata)
+        var untagged: CMVideoFormatDescription?
+        let status = CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault,
+            codecType: kCMVideoCodecType_HEVC, width: 640, height: 360, extensions: nil,
+            formatDescriptionOut: &untagged)
+        try #require(status == noErr)
+        let missing = try #require(untagged)
+        #expect(VideoColorMetadata.declaredProfile(in: [sdr, sdr]) == .rec709)
+        #expect(VideoColorMetadata.declaredProfile(in: [sdr, hlg]) == nil)
+        #expect(VideoColorMetadata.declaredProfile(in: [hlg, missing]) == nil)
+        #expect(VideoColorMetadata.declaredProfile(in: []) == nil)
+    }
+
     @Test func mixedCompositionUsesHDRPriorityIndependentOfClipOrder() {
         let hlg = RenderColorProfile.resolve(colorimetry: "hlg", requestedCodec: "hevc").metadata
         let pq = RenderColorProfile.resolve(colorimetry: "pq", requestedCodec: "hevc").metadata

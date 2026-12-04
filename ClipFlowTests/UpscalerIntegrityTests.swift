@@ -15,7 +15,8 @@ struct UpscalerIntegrityTests {
                 userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    private func makeSource(color: VideoColorMetadata, frameCount: Int = 12) async throws -> URL {
+    private func makeSource(color: VideoColorMetadata, frameCount: Int = 12,
+                            cameraHLG: Bool = false) async throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("upscale-source-\(UUID().uuidString).mov")
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
@@ -26,15 +27,21 @@ struct UpscalerIntegrityTests {
                 try? FileManager.default.removeItem(at: url)
             }
         }
+        var compression: [String: Any] = [
+            AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String,
+            AVVideoAverageBitRateKey: 2_000_000,
+        ]
+        if cameraHLG {
+            compression[kVTCompressionPropertyKey_HDRMetadataInsertionMode as String] =
+                kVTHDRMetadataInsertionMode_Auto as String
+            compression[kVTCompressionPropertyKey_PreserveDynamicHDRMetadata as String] = false
+        }
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: 320,
             AVVideoHeightKey: 180,
             AVVideoColorPropertiesKey: color.writerProperties,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String,
-                AVVideoAverageBitRateKey: 2_000_000,
-            ],
+            AVVideoCompressionPropertiesKey: compression,
         ])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input,
             sourcePixelBufferAttributes: [
@@ -58,6 +65,11 @@ struct UpscalerIntegrityTests {
             #expect(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &candidate) == kCVReturnSuccess)
             let buffer = try #require(candidate)
             color.apply(to: buffer)
+            if cameraHLG {
+                let ambient = Data([0, 0x2f, 0xe9, 0xa0, 0x3d, 0x13, 0x40, 0x42])
+                CVBufferSetAttachment(buffer, kCVImageBufferAmbientViewingEnvironmentKey,
+                                      ambient as CFData, .shouldPropagate)
+            }
             CVPixelBufferLockBaseAddress(buffer, [])
             for plane in 0..<2 {
                 let base = try #require(CVPixelBufferGetBaseAddressOfPlane(buffer, plane))
@@ -68,10 +80,10 @@ struct UpscalerIntegrityTests {
                         let band = min(2, column * 3 / 320)
                         let code: UInt16
                         if plane == 0 {
-                            code = [UInt16(300), 520, 820][band]
+                            code = [UInt16(300), 520, 772][band]
                         } else {
-                            let cb: [UInt16] = [440, 512, 550]
-                            let cr: [UInt16] = [590, 512, 470]
+                            let cb: [UInt16] = [440, 512, 572]
+                            let cr: [UInt16] = [590, 512, 480]
                             code = column.isMultiple(of: 2) ? cb[band] : cr[band]
                         }
                         pixels[column] = code << 6
@@ -91,10 +103,11 @@ struct UpscalerIntegrityTests {
         return url
     }
 
-    private func patches(_ url: URL, yFraction: Double = 0.5) async throws -> [(Double, Double, Double)] {
+    private func patches(_ url: URL, yFraction: Double = 0.5, at time: CMTime = .zero) async throws -> [(Double, Double, Double)] {
         let asset = AVURLAsset(url: url)
         let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
         let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(start: time, duration: CMTime(value: 1, timescale: 10))
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
             AVVideoAllowWideColorKey: true,
@@ -150,6 +163,66 @@ struct UpscalerIntegrityTests {
             #expect(abs(actual.0 - original.0) < 20, "Upscale changed luminance for \(label)")
             #expect(abs(actual.1 - original.1) < 12, "Upscale changed Cb for \(label)")
             #expect(abs(actual.2 - original.2) < 12, "Upscale changed Cr for \(label)")
+        }
+    }
+
+    @Test("Adding SDR footage on either side keeps the HDR shot's colors without overlays",
+          .timeLimit(.minutes(5)))
+    func mixedMontagePreservesHDRShots() async throws {
+        let hlg = RenderColorProfile.resolve(colorimetry: "hlg", requestedCodec: "hevc").metadata
+        let hdr = try await makeSource(color: hlg, cameraHLG: true)
+        defer { try? FileManager.default.removeItem(at: hdr) }
+        let sdr = try await makeSource(color: .rec709)
+        defer { try? FileManager.default.removeItem(at: sdr) }
+        let music = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).m4a")
+        try makeMusic(at: music, duration: 2)
+        defer { try? FileManager.default.removeItem(at: music) }
+        let span = CMTime(value: 12, timescale: 30)
+        let range = CMTimeRange(start: .zero, duration: span)
+        var references = [0: try await patches(hdr)]
+        for order in [[1], [0], [1, 0, 1, 0], [0, 1, 0, 1]] {
+            let placements = order.enumerated().map { index, id in
+                MontagePlacement(clipID: id, slotIndex: index, sourceRange: range,
+                                 timelineStart: CMTimeMultiply(span, multiplier: Int32(index)),
+                                 timelineDuration: span, section: .verse)
+            }
+            let plan = MontagePlan(placements: placements, skippedClipIDs: [],
+                                   totalDuration: CMTimeMultiply(span, multiplier: Int32(order.count)),
+                                   musicStart: .zero)
+            var montage = try await MontageComposer.build(plan: plan, sources: [0: hdr, 1: sdr],
+                                                          musicURL: music, outputFormat: .landscape,
+                                                          renderAtNativeSize: true)
+            montage.outputSize = montage.renderSize
+            // Compare SDR samples after converting the isolated reference to
+            // the same HLG space used for the mixed timelines.
+            if order == [1] { hlg.apply(to: montage.videoComposition) }
+            let url = try await MontageComposer.export(montage, outputFilename: "\(UUID()).mov") { _ in }
+            defer { try? FileManager.default.removeItem(at: url) }
+            let asset = AVURLAsset(url: url)
+            let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
+            let tags = VideoColorMetadata.declaredProfile(in: try await track.load(.formatDescriptions))
+            #expect(tags == hlg)
+            if order == [1] {
+                references[1] = try await patches(url)
+                continue
+            }
+            // Exercise the second encode on the identical timeline with no
+            // overlays. Compare both stages separately to locate a shift.
+            let finished = try await MontageUpscaler.upscale(source: url, to: montage.renderSize,
+                                                              overlays: [], frameRate: 60) { _ in }
+            defer { try? FileManager.default.removeItem(at: finished) }
+            for placement in placements {
+                let reference = try #require(references[placement.clipID])
+                let time = CMTimeAdd(placement.timelineStart, CMTime(value: 1, timescale: 5))
+                for stage in [url, finished] {
+                    let output = try await patches(stage, at: time)
+                    for (src, dst) in zip(reference, output) {
+                        #expect(abs(src.0 - dst.0) < 24, "Luma shift at \(stage.lastPathComponent)")
+                        #expect(abs(src.1 - dst.1) < 16, "Cb shift at \(stage.lastPathComponent)")
+                        #expect(abs(src.2 - dst.2) < 16, "Cr shift at \(stage.lastPathComponent)")
+                    }
+                }
+            }
         }
     }
 
