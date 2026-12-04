@@ -62,6 +62,86 @@ enum MontageUpscaler {
                         overlays: [ResolvedOverlay],
                         frameRate: Int32,
                         onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        do {
+            return try await writeFrames(source: source, to: targetSize, overlays: overlays,
+                                         frameRate: frameRate, onProgress: onProgress)
+        } catch MontageUpscalerError.writerFailed(let reason) {
+            try Task.checkCancellation()
+            do {
+                return try await systemExport(source: source, to: targetSize, overlays: overlays,
+                                              frameRate: frameRate, onProgress: onProgress)
+            } catch {
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                throw MontageUpscalerError.writerFailed(
+                    "encodage initial : \(reason) ; reprise système : \(diagnostic(error))")
+            }
+        }
+    }
+
+    private static func diagnostic(_ error: Error) -> String {
+        let ns = error as NSError
+        let cause = (ns.userInfo[NSUnderlyingErrorKey] as? NSError).map {
+            " (\($0.domain) \($0.code))"
+        } ?? ""
+        return "\(ns.localizedDescription) [\(ns.domain) \(ns.code)]\(cause)"
+    }
+
+    /// The intermediate already contains the complete timeline and soundtrack.
+    /// Use the system-selected HEVC configuration if the custom writer fails.
+    static func systemExport(source: URL, to size: CGSize, overlays: [ResolvedOverlay],
+                             frameRate: Int32,
+                             onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        try Task.checkCancellation()
+        let asset = AVURLAsset(url: source)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw MontageUpscalerError.noVideoTrack
+        }
+        let color = VideoColorMetadata(formatDescriptions: try await track.load(.formatDescriptions))
+        let cache = OverlayImageCache(overlays: overlays, size: size)
+        let context = CIContext(options: [.cacheIntermediates: false, .workingFormat: CIFormat.RGBAh])
+        let video = AVMutableVideoComposition(asset: asset, applyingCIFiltersWithHandler: { request in
+            let extent = request.sourceImage.extent
+            let origin = CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
+            var image = request.sourceImage.transformed(by: origin)
+            let scale = size.height / extent.height
+            if extent.size != size {
+                image = image.applyingFilter("CILanczosScaleTransform", parameters: [
+                    kCIInputScaleKey: scale, kCIInputAspectRatioKey: size.width / (extent.width * scale)
+                ])
+            }
+            if let overlay = cache.image(at: request.compositionTime.seconds) {
+                image = overlay.composited(over: image)
+            }
+            request.finish(with: image.cropped(to: CGRect(origin: .zero, size: size)), context: context)
+        })
+        video.renderSize = size
+        video.frameDuration = CMTime(value: 1, timescale: frameRate)
+        color.apply(to: video)
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHEVCHighestQuality) else {
+            throw MontageUpscalerError.writerFailed("session HEVC indisponible")
+        }
+        session.videoComposition = video
+        let output = source.deletingLastPathComponent().appendingPathComponent("up-\(UUID()).mov")
+        let progress = Task {
+            for await state in session.states(updateInterval: 0.25) {
+                if case .exporting(let value) = state { onProgress(min(0.99, value.fractionCompleted)) }
+            }
+        }
+        defer { progress.cancel() }
+        do {
+            try await session.export(to: output, as: .mov)
+            try Task.checkCancellation()
+        } catch {
+            try? FileManager.default.removeItem(at: output)
+            throw error
+        }
+        onProgress(1)
+        return output
+    }
+
+    private static func writeFrames(source: URL, to targetSize: CGSize, overlays: [ResolvedOverlay],
+                                    frameRate: Int32,
+                                    onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         try Task.checkCancellation()
         let asset = AVURLAsset(url: source)
         guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
@@ -125,14 +205,14 @@ enum MontageUpscaler {
         // MARK: Écriture
         let writer: AVAssetWriter
         do { writer = try AVAssetWriter(outputURL: output, fileType: .mov) }
-        catch { throw MontageUpscalerError.writerFailed(error.localizedDescription) }
+        catch { throw MontageUpscalerError.writerFailed(diagnostic(error)) }
 
         var completed = false
         defer {
             if !completed {
-                reader.cancelReading()
-                audioReader?.cancelReading()
-                writer.cancelWriting()
+                if reader.status == .reading { reader.cancelReading() }
+                if audioReader?.status == .reading { audioReader?.cancelReading() }
+                if writer.status == .writing { writer.cancelWriting() }
                 try? FileManager.default.removeItem(at: output)
             }
         }
@@ -171,6 +251,8 @@ enum MontageUpscaler {
                 kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
                 kCVPixelBufferWidthKey as String: Int(targetSize.width),
                 kCVPixelBufferHeightKey as String: Int(targetSize.height),
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
             ])
         guard writer.canAdd(videoInput) else {
             throw MontageUpscalerError.writerFailed("entrée vidéo refusée")
@@ -199,13 +281,14 @@ enum MontageUpscaler {
         }
         guard writer.startWriting() else {
             throw MontageUpscalerError.writerFailed(
-                writer.error?.localizedDescription ?? "démarrage refusé")
+                writer.error.map { diagnostic($0) } ?? "démarrage refusé")
         }
         writer.startSession(atSourceTime: .zero)
 
         // Render explicitly into the source's RGB space, and keep intermediate
         // precision above 8 bits for HDR (including composited overlays).
         var contextOptions: [CIContextOption: Any] = [.useSoftwareRenderer: false,
+                                                     .cacheIntermediates: false,
                                                      .workingFormat: CIFormat.RGBAh]
         contextOptions[.workingColorSpace] = sourceColorSpace
         contextOptions[.outputColorSpace] = sourceColorSpace
@@ -230,95 +313,99 @@ enum MontageUpscaler {
                         let queue = DispatchQueue(label: "clipflow.upscale.video")
                         videoInput.requestMediaDataWhenReady(on: queue) {
                             while videoInput.isReadyForMoreMediaData {
-                                if state.isCancelled {
-                                    reader.cancelReading()
-                                    state.finish(cont, throwing: CancellationError())
-                                    return
-                                }
-                                guard let sample = videoOutput.copyNextSampleBuffer() else {
-                                    // Fin de piste OU échec de lecture : seul le statut
-                                    // du lecteur les distingue. Sans ce test, une
-                                    // lecture interrompue rendait un fichier partiel
-                                    // sans que rien ne le signale.
-                                    if reader.status != .completed {
+                                let appended = autoreleasepool { () -> Bool in
+                                    if state.isCancelled {
+                                        reader.cancelReading()
+                                        state.finish(cont, throwing: CancellationError())
+                                        return false
+                                    }
+                                    guard let sample = videoOutput.copyNextSampleBuffer() else {
+                                        // Fin de piste OU échec de lecture : seul le statut
+                                        // du lecteur les distingue. Sans ce test, une
+                                        // lecture interrompue rendait un fichier partiel
+                                        // sans que rien ne le signale.
+                                        if reader.status != .completed {
+                                            state.finish(cont, throwing: MontageUpscalerError.readerFailed(
+                                                reader.error?.localizedDescription ?? "lecture interrompue"))
+                                        } else {
+                                            state.finish(cont, throwing: nil) { end.finish(videoInput) }
+                                        }
+                                        return false
+                                    }
+                                    guard let buffer = CMSampleBufferGetImageBuffer(sample) else {
                                         state.finish(cont, throwing: MontageUpscalerError.readerFailed(
-                                            reader.error?.localizedDescription ?? "lecture interrompue"))
-                                    } else {
-                                        state.finish(cont, throwing: nil) { end.finish(videoInput) }
+                                            "échantillon vidéo sans image"))
+                                        return false
                                     }
-                                    return
-                                }
-                                guard let buffer = CMSampleBufferGetImageBuffer(sample) else {
-                                    state.finish(cont, throwing: MontageUpscalerError.readerFailed(
-                                        "échantillon vidéo sans image"))
-                                    return
-                                }
-                                let time = CMSampleBufferGetPresentationTimeStamp(sample)
+                                    let time = CMSampleBufferGetPresentationTimeStamp(sample)
 
-                                var image = CIImage(cvPixelBuffer: buffer, options: imageOptions)
-                                // LANCZOS : le filtre d'agrandissement, et la seule
-                                // raison d'être de cette passe.
-                                let source = image.extent
-                                if source.width > 0, source.height > 0 {
-                                    let scale = targetSize.height / source.height
-                                    if abs(scale - 1) > 0.001,
-                                       let filter = CIFilter(name: "CILanczosScaleTransform") {
-                                        filter.setValue(image, forKey: kCIInputImageKey)
-                                        filter.setValue(scale, forKey: kCIInputScaleKey)
-                                        filter.setValue(targetSize.width / (source.width * scale),
-                                                        forKey: kCIInputAspectRatioKey)
-                                        if let scaled = filter.outputImage { image = scaled }
+                                    var image = CIImage(cvPixelBuffer: buffer, options: imageOptions)
+                                    // LANCZOS : le filtre d'agrandissement, et la seule
+                                    // raison d'être de cette passe.
+                                    let source = image.extent
+                                    if source.width > 0, source.height > 0 {
+                                        let scale = targetSize.height / source.height
+                                        if abs(scale - 1) > 0.001,
+                                           let filter = CIFilter(name: "CILanczosScaleTransform") {
+                                            filter.setValue(image, forKey: kCIInputImageKey)
+                                            filter.setValue(scale, forKey: kCIInputScaleKey)
+                                            filter.setValue(targetSize.width / (source.width * scale),
+                                                            forKey: kCIInputAspectRatioKey)
+                                            if let scaled = filter.outputImage { image = scaled }
+                                        }
                                     }
-                                }
-                                // L'ORIGINE EST RAMENÉE À ZÉRO. `render(_:to:)` fait
-                                // correspondre l'origine de l'extent au coin du tampon :
-                                // un extent décalé d'une fraction de pixel après mise à
-                                // l'échelle décalerait toute l'image.
-                                if image.extent.origin != .zero {
-                                    image = image.transformed(by: CGAffineTransform(
-                                        translationX: -image.extent.origin.x,
-                                        y: -image.extent.origin.y))
-                                }
+                                    // L'ORIGINE EST RAMENÉE À ZÉRO. `render(_:to:)` fait
+                                    // correspondre l'origine de l'extent au coin du tampon :
+                                    // un extent décalé d'une fraction de pixel après mise à
+                                    // l'échelle décalerait toute l'image.
+                                    if image.extent.origin != .zero {
+                                        image = image.transformed(by: CGAffineTransform(
+                                            translationX: -image.extent.origin.x,
+                                            y: -image.extent.origin.y))
+                                    }
 
-                                if let overlayImage = overlayCache.image(at: time.seconds) {
-                                    image = overlayImage.composited(over: image)
-                                }
+                                    if let overlayImage = overlayCache.image(at: time.seconds) {
+                                        image = overlayImage.composited(over: image)
+                                    }
 
-                                guard let pool = adaptor.pixelBufferPool else {
-                                    reader.cancelReading()
-                                    state.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                        "réserve de tampons indisponible"))
-                                    return
+                                    guard let pool = adaptor.pixelBufferPool else {
+                                        reader.cancelReading()
+                                        state.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                            "réserve de tampons indisponible"))
+                                        return false
+                                    }
+                                    var out: CVPixelBuffer?
+                                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
+                                    guard let outBuffer = out else {
+                                        reader.cancelReading()
+                                        state.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                            "tampon de sortie indisponible"))
+                                        return false
+                                    }
+                                    // ÉTIQUETTES RECOPIÉES DE LA SOURCE sur le tampon :
+                                    // l'encodeur lit d'abord celles-ci, et un tampon nu le
+                                    // laisse deviner. Elles disent la même chose que
+                                    // l'espace du contexte et que les réglages de
+                                    // l'écrivain — les trois s'accordent, sur la valeur
+                                    // lue et non sur une valeur choisie.
+                                    sourceColor.apply(to: outBuffer)
+                                    context.render(image, to: outBuffer,
+                                                   bounds: CGRect(origin: .zero, size: targetSize),
+                                                   colorSpace: sourceColorSpace)
+                                    if sourceColor.isHDR {
+                                        VideoColorMetadata.copyAmbientViewingEnvironment(
+                                            from: buffer, to: outBuffer, fallback: ambientEnvironment)
+                                    }
+                                    guard adaptor.append(outBuffer, withPresentationTime: time) else {
+                                        reader.cancelReading()
+                                        state.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                            writer.error.map { diagnostic($0) } ?? "image refusée par l'écrivain"))
+                                        return false
+                                    }
+                                    onProgress(min(0.99, time.seconds / total))
+                                    return true
                                 }
-                                var out: CVPixelBuffer?
-                                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
-                                guard let outBuffer = out else {
-                                    reader.cancelReading()
-                                    state.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                        "tampon de sortie indisponible"))
-                                    return
-                                }
-                                // ÉTIQUETTES RECOPIÉES DE LA SOURCE sur le tampon :
-                                // l'encodeur lit d'abord celles-ci, et un tampon nu le
-                                // laisse deviner. Elles disent la même chose que
-                                // l'espace du contexte et que les réglages de
-                                // l'écrivain — les trois s'accordent, sur la valeur
-                                // lue et non sur une valeur choisie.
-                                sourceColor.apply(to: outBuffer)
-                                context.render(image, to: outBuffer,
-                                               bounds: CGRect(origin: .zero, size: targetSize),
-                                               colorSpace: sourceColorSpace)
-                                if sourceColor.isHDR {
-                                    VideoColorMetadata.copyAmbientViewingEnvironment(
-                                        from: buffer, to: outBuffer, fallback: ambientEnvironment)
-                                }
-                                guard adaptor.append(outBuffer, withPresentationTime: time) else {
-                                    reader.cancelReading()
-                                    state.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                        writer.error?.localizedDescription ?? "image refusée par l'écrivain"))
-                                    return
-                                }
-                                onProgress(min(0.99, time.seconds / total))
+                                if !appended { return }
                             }
                         }
                         state.attach(cont, on: queue)
@@ -354,7 +441,7 @@ enum MontageUpscaler {
                                     guard audioInput.append(sample) else {
 
                                         audioState.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                            writer.error?.localizedDescription ?? "écriture de la musique refusée"))
+                                            writer.error.map { diagnostic($0) } ?? "écriture de la musique refusée"))
                                         return
                                     }
                                 }
@@ -366,21 +453,33 @@ enum MontageUpscaler {
                     }
                 }
             }
-            // next() throws immediately on a failed producer. Exiting the group
-            // cancels its peer, whose continuation is explicitly resumed.
-            while let _ = try await group.next() { }
+            // A failed writer can stop requesting media from both inputs. Surface
+            // that failure even when neither readiness callback runs again.
+            group.addTask {
+                while true {
+                    try await Task.sleep(for: .milliseconds(250))
+                    if writer.status == .failed {
+                        throw MontageUpscalerError.writerFailed(
+                            writer.error.map { diagnostic($0) } ?? "session interrompue")
+                    }
+                }
+            }
+            defer { group.cancelAll() }
+            for _ in 0..<(audioInput == nil ? 1 : 2) {
+                _ = try await group.next()
+            }
         }
 
         try Task.checkCancellation()
         guard writer.status == .writing else {
             throw MontageUpscalerError.writerFailed(
-                writer.error?.localizedDescription ?? "session d'ecriture interrompue")
+                writer.error.map { diagnostic($0) } ?? "session d'ecriture interrompue")
         }
         await writer.finishWriting()
         try Task.checkCancellation()
         guard writer.status == .completed else {
             throw MontageUpscalerError.writerFailed(
-                writer.error?.localizedDescription ?? "fichier incomplet")
+                writer.error.map { diagnostic($0) } ?? "fichier incomplet")
         }
         completed = true
         onProgress(1)
@@ -486,7 +585,8 @@ private final class UpscaleState: @unchecked Sendable {
 /// disparaissent. L'image composée ne change donc qu'aux bornes des portées,
 /// c'est-à-dire quelques fois par montage : la redessiner à chaque image
 /// coûterait des milliers de rendus de texte pour un résultat identique.
-private final class OverlayImageCache {
+private final class OverlayImageCache: @unchecked Sendable {
+    private let lock = NSLock()
     private let overlays: [ResolvedOverlay]
     private let size: CGSize
     private var cachedLayers: [Int] = []
@@ -498,6 +598,8 @@ private final class OverlayImageCache {
     }
 
     func image(at seconds: Double) -> CIImage? {
+        lock.lock()
+        defer { lock.unlock() }
         let visible = overlays.filter { overlay in
             let start = overlay.start.seconds
             let end = start + overlay.duration.seconds

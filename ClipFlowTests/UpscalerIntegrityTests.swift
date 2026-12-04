@@ -303,6 +303,67 @@ struct UpscalerIntegrityTests {
         #expect(verification.frameCount == 48)
     }
 
+    @Test("System export preserves 64 short cuts, the overlay, colors and soundtrack",
+          .timeLimit(.minutes(5)), arguments: ["sdr", "hlg"])
+    func systemExportAfterWriterFailure(label: String) async throws {
+        let color = RenderColorProfile.resolve(colorimetry: label, requestedCodec: "hevc").metadata
+        let source = try await makeSource(color: color)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let music = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).m4a")
+        defer { try? FileManager.default.removeItem(at: music) }
+        let slot = CMTime(value: 177, timescale: 1000)
+        let total = CMTimeMultiply(slot, multiplier: 64)
+        try makeMusic(at: music, duration: 12)
+        let placements = (0..<64).map { index in
+            MontagePlacement(clipID: index, slotIndex: index,
+                             sourceRange: CMTimeRange(start: .zero, duration: slot),
+                             timelineStart: CMTimeMultiply(slot, multiplier: Int32(index)),
+                             timelineDuration: slot, section: .verse)
+        }
+        let plan = MontagePlan(placements: placements, skippedClipIDs: [],
+                               totalDuration: total, musicStart: .zero)
+        let sources = Dictionary(uniqueKeysWithValues: (0..<64).map { ($0, source) })
+        var montage = try await MontageComposer.build(plan: plan, sources: sources, musicURL: music,
+                                                       outputFormat: .landscape, renderAtNativeSize: true)
+        montage.outputSize = montage.renderSize
+        let base = try await MontageComposer.export(montage, outputFilename: "\(UUID()).mov") { _ in }
+        defer { try? FileManager.default.removeItem(at: base) }
+        let logo = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
+        defer { try? FileManager.default.removeItem(at: logo) }
+        let logoImage = UIGraphicsImageRenderer(size: CGSize(width: 60, height: 24)).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 60, height: 24))
+        }
+        try #require(logoImage.pngData()).write(to: logo)
+        let overlay = ResolvedOverlay(kind: .image, text: "", imageURL: logo,
+                                      centerX: 1.0 / 6, centerY: 0.25, opacity: 1, relativeWidth: 0.18,
+                                      start: .zero, duration: total, stackOrder: 0)
+        let size = CGSize(width: 640, height: 360)
+        let finished = try await MontageUpscaler.systemExport(source: base, to: size, overlays: [overlay],
+                                                              frameRate: 60) { _ in }
+        defer { try? FileManager.default.removeItem(at: finished) }
+        let asset = AVURLAsset(url: finished)
+        let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let actualSize = try await track.load(.naturalSize)
+        #expect(actualSize == size)
+        let tags = VideoColorMetadata(formatDescriptions: try await track.load(.formatDescriptions))
+        #expect(tags == color)
+        let beforeAudio = try await measureAudio(base)
+        let afterAudio = try await measureAudio(finished)
+        #expect(abs(afterAudio.duration - beforeAudio.duration) < 0.025)
+        #expect(afterAudio.rms > 0.08)
+        let before = try await patches(base)
+        let last = CMTimeSubtract(total, CMTime(value: 1, timescale: 60))
+        let after = try await patches(finished, at: last)
+        for (src, dst) in zip(before, after) {
+            #expect(abs(src.0 - dst.0) < 24)
+            #expect(abs(src.1 - dst.1) < 16)
+            #expect(abs(src.2 - dst.2) < 16)
+        }
+        let logoPatch = try await patches(finished, yFraction: 0.25)[0]
+        #expect(logoPatch.0 > before[0].0 + 60)
+    }
+
     @Test func cancelledUpscaleDoesNotCreateAnOutput() async throws {
         let source = try await makeSource(color: .rec709)
         defer { try? FileManager.default.removeItem(at: source) }
