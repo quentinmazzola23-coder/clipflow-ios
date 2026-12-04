@@ -5,7 +5,7 @@ import CoreGraphics
 
 /// Keep the three independent color characteristics together. "SDR" describes
 /// dynamic range; it does not imply Rec.709 primaries or a Rec.709 YCbCr matrix.
-struct VideoColorMetadata: Equatable, Sendable {
+struct VideoColorMetadata: Hashable, Sendable {
     var primaries: String
     var transferFunction: String
     var yCbCrMatrix: String
@@ -31,6 +31,24 @@ struct VideoColorMetadata: Equatable, Sendable {
         primaries = value(kCMFormatDescriptionExtension_ColorPrimaries) ?? fallback.primaries
         transferFunction = value(kCMFormatDescriptionExtension_TransferFunction) ?? fallback.transferFunction
         yCbCrMatrix = value(kCMFormatDescriptionExtension_YCbCrMatrix) ?? fallback.yCbCrMatrix
+    }
+
+    /// Return a track-wide profile only when every format description actually
+    /// declares all three components and agrees with the others.
+    static func declaredProfile(in descriptions: [CMFormatDescription]) -> VideoColorMetadata? {
+        var common: VideoColorMetadata?
+        for description in descriptions {
+            func tag(_ key: CFString) -> String? {
+                CMFormatDescriptionGetExtension(description, extensionKey: key) as? String
+            }
+            guard let p = tag(kCMFormatDescriptionExtension_ColorPrimaries),
+                  let t = tag(kCMFormatDescriptionExtension_TransferFunction),
+                  let m = tag(kCMFormatDescriptionExtension_YCbCrMatrix) else { return nil }
+            let profile = VideoColorMetadata(primaries: p, transferFunction: t, yCbCrMatrix: m)
+            if let common, common != profile { return nil }
+            common = profile
+        }
+        return common
     }
 
     init(buffer: CVPixelBuffer, fallback: VideoColorMetadata = .rec709) {

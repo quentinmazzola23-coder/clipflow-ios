@@ -88,10 +88,17 @@ enum MontageUpscaler {
         do { reader = try AVAssetReader(asset: asset) }
         catch { throw MontageUpscalerError.readerFailed(error.localizedDescription) }
 
-        let videoOutput = AVAssetReaderTrackOutput(
-            track: videoTrack,
-            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
-                             AVVideoAllowWideColorKey: true])
+        var readerSettings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat, AVVideoAllowWideColorKey: true,
+        ]
+        if sourceColor.transferFunction == AVVideoTransferFunction_ITU_R_2100_HLG {
+            // Use Dolby Vision 8.4's native HLG base for editing. Display
+            // adjustments from the previous encode must not feed the next.
+            readerSettings[AVVideoDecompressionPropertiesKey] = [
+                kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata as String: false,
+            ]
+        }
+        let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: readerSettings)
         videoOutput.alwaysCopiesSampleData = true
         guard reader.canAdd(videoOutput) else {
             throw MontageUpscalerError.readerFailed("sortie vidéo refusée")

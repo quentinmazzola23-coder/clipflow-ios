@@ -78,15 +78,21 @@ enum MontageComposer {
         guard !plan.placements.isEmpty else { throw MontageComposerError.emptyPlan }
 
         let composition = AVMutableComposition()
-        guard let videoTrack = composition.addMutableTrack(
-            withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid
-        ) else { throw MontageComposerError.compositionFailed("piste vidéo") }
-
-        // Une instruction unique sur toute la durée, avec une transformation
-        // par segment : c'est le mécanisme prévu pour une piste séquentielle
-        // dont les segments n'ont pas tous la même orientation.
-        let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
-
+        // Keep unlike color descriptions on separate input tracks.
+        enum TrackKey: Hashable {
+            case color(VideoColorMetadata)
+            case unspecified(URL)
+        }
+        var videoTracks: [TrackKey: (track: AVMutableCompositionTrack, end: CMTime)] = [:]
+        var instructions: [AVMutableVideoCompositionInstruction] = []
+        func addInstruction(from start: CMTime, to end: CMTime,
+                            layer: AVVideoCompositionLayerInstruction? = nil) {
+            guard CMTimeCompare(start, end) < 0 else { return }
+            let instruction = AVMutableVideoCompositionInstruction()
+            instruction.timeRange = CMTimeRange(start: start, end: end)
+            instruction.layerInstructions = layer.map { [$0] } ?? []
+            instructions.append(instruction)
+        }
         // Les fichiers sont ouverts UNE fois chacun, même utilisés plusieurs
         // fois. L'ASSET EST RETENU DANS LE CACHE, et c'est capital :
         // AVAssetTrack ne retient PAS son AVAsset (référence faible). Ne
@@ -95,8 +101,8 @@ enum MontageComposer {
         // « Opération impossible » dès le clip 1, systématiquement.
         var loadedTracks: [URL: (asset: AVURLAsset, track: AVAssetTrack,
                                  range: CMTimeRange, size: CGSize,
-                                 transform: CGAffineTransform)] = [:]
-        var sourceColors: [VideoColorMetadata] = []
+                                 transform: CGAffineTransform, color: VideoColorMetadata?)] = [:]
+        var sourceColors: [VideoColorMetadata?] = []
         var renderSize = CGSize.zero
         var outputSize = CGSize.zero
         var cursor = CMTime.zero
@@ -114,7 +120,7 @@ enum MontageComposer {
                 throw MontageComposerError.missingSource(clipID: placement.clipID)
             }
             let info: (asset: AVURLAsset, track: AVAssetTrack, range: CMTimeRange,
-                       size: CGSize, transform: CGAffineTransform)
+                       size: CGSize, transform: CGAffineTransform, color: VideoColorMetadata?)
             if let cached = loadedTracks[url] {
                 info = cached
             } else {
@@ -125,10 +131,10 @@ enum MontageComposer {
                 let (naturalSize, transform, trackRange) = try await track.load(
                     .naturalSize, .preferredTransform, .timeRange
                 )
-                info = (asset, track, trackRange, naturalSize, transform)
+                let color = VideoColorMetadata.declaredProfile(in: try await track.load(.formatDescriptions))
+                info = (asset, track, trackRange, naturalSize, transform, color)
                 loadedTracks[url] = info
-                sourceColors.append(VideoColorMetadata(
-                    formatDescriptions: try await track.load(.formatDescriptions)))
+                sourceColors.append(color)
             }
 
             // TAILLE DE RENDU : 4K dans le format CHOISI, jamais celle du
@@ -153,13 +159,23 @@ enum MontageComposer {
                     : outputFormat.renderSize(sourceOriented: orientedSize)
             }
 
-            // Trou entre le curseur et le créneau (créneau dégénéré filtré en
-            // amont) : comblé par du vide plutôt qu'un désalignement — les
-            // beats SUIVANTS restent calés sur la musique.
-            if CMTimeCompare(placement.timelineStart, cursor) > 0 {
-                videoTrack.insertEmptyTimeRange(
-                    CMTimeRange(start: cursor, end: placement.timelineStart)
-                )
+            let key = info.color.map(TrackKey.color) ?? .unspecified(url)
+            let videoTrack: AVMutableCompositionTrack
+            let trackEndTime: CMTime
+            if let existing = videoTracks[key] {
+                videoTrack = existing.track
+                trackEndTime = existing.end
+            } else {
+                guard let track = composition.addMutableTrack(withMediaType: .video,
+                        preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                    throw MontageComposerError.compositionFailed("piste vidéo")
+                }
+                videoTrack = track
+                trackEndTime = .zero
+            }
+            addInstruction(from: cursor, to: placement.timelineStart)
+            if CMTimeCompare(trackEndTime, placement.timelineStart) < 0 {
+                videoTrack.insertEmptyTimeRange(CMTimeRange(start: trackEndTime, end: placement.timelineStart))
             }
 
             // BORNAGE À LA PISTE avant insertion : la durée du CONTENEUR peut
@@ -207,6 +223,7 @@ enum MontageComposer {
                 toDuration: placement.timelineDuration
             )
 
+            let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
             layerInstruction.setTransform(
                 fillTransform(size: info.size, transform: info.transform,
                               into: renderSize, cropToFill: cropToFill,
@@ -214,6 +231,8 @@ enum MontageComposer {
                 at: placement.timelineStart
             )
             cursor = CMTimeAdd(placement.timelineStart, placement.timelineDuration)
+            videoTracks[key] = (videoTrack, cursor)
+            addInstruction(from: placement.timelineStart, to: cursor, layer: layerInstruction)
         }
 
         // Piste musicale : la fenêtre exacte du montage, à partir du beat de
@@ -246,17 +265,16 @@ enum MontageComposer {
             }
         }
 
-        let instruction = AVMutableVideoCompositionInstruction()
-        instruction.timeRange = CMTimeRange(start: .zero, duration: plan.totalDuration)
-        instruction.layerInstructions = [layerInstruction]
-
+        addInstruction(from: cursor, to: plan.totalDuration)
         let videoComposition = AVMutableVideoComposition()
-        videoComposition.instructions = [instruction]
+        videoComposition.instructions = instructions
         videoComposition.renderSize = renderSize
-        // Resolve the actual source tags, then let AVFoundation convert mixed
-        // clips into that output space before compositing. A bare SDR label is
-        // insufficient to determine either primaries or a YCbCr matrix.
-        VideoColorMetadata.compositionOutput(for: sourceColors).apply(to: videoComposition)
+        // A missing color tag is not evidence that the video is Rec.709.
+        // Leave the compositor in automatic mode when a track has no single
+        // declared profile. Otherwise preserve the existing output policy.
+        if sourceColors.allSatisfy({ $0 != nil }) {
+            VideoColorMetadata.compositionOutput(for: sourceColors.compactMap { $0 }).apply(to: videoComposition)
+        }
         // 60 i/s, demandé explicitement, avec la conséquence assumée : un clip
         // ralenti 0,5× depuis une source 60 i/s ne produit une image NOUVELLE
         // qu'une fois sur deux, et l'encodeur duplique l'autre. Le fichier est
