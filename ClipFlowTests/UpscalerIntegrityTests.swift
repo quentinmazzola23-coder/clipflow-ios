@@ -55,42 +55,44 @@ struct UpscalerIntegrityTests {
         guard writer.startWriting() else { throw writer.error ?? failure("Fixture writer failed") }
         writer.startSession(atSourceTime: .zero)
         let pool = try #require(adaptor.pixelBufferPool)
+        // Every frame in this color chart is identical. Leave the pixels
+        // immutable while the encoder retains the buffer at multiple times.
+        var candidate: CVPixelBuffer?
+        #expect(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &candidate) == kCVReturnSuccess)
+        let buffer = try #require(candidate)
+        color.apply(to: buffer)
+        if cameraHLG {
+            let ambient = Data([0, 0x2f, 0xe9, 0xa0, 0x3d, 0x13, 0x40, 0x42])
+            CVBufferSetAttachment(buffer, kCVImageBufferAmbientViewingEnvironmentKey,
+                                  ambient as CFData, .shouldPropagate)
+        }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        for plane in 0..<2 {
+            let base = try #require(CVPixelBufferGetBaseAddressOfPlane(buffer, plane))
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
+            for row in 0..<CVPixelBufferGetHeightOfPlane(buffer, plane) {
+                let pixels = base.advanced(by: row * stride).assumingMemoryBound(to: UInt16.self)
+                for column in 0..<320 {
+                    let band = min(2, column * 3 / 320)
+                    let code: UInt16
+                    if plane == 0 {
+                        code = [UInt16(300), 520, 772][band]
+                    } else {
+                        let cb: [UInt16] = [440, 512, 572]
+                        let cr: [UInt16] = [590, 512, 480]
+                        code = column.isMultiple(of: 2) ? cb[band] : cr[band]
+                    }
+                    pixels[column] = code << 6
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
         for frame in 0..<frameCount {
             while !input.isReadyForMoreMediaData {
                 try Task.checkCancellation()
                 guard writer.status == .writing else { throw writer.error ?? failure("Fixture writer stopped") }
                 try await Task.sleep(for: .milliseconds(2))
             }
-            var candidate: CVPixelBuffer?
-            #expect(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &candidate) == kCVReturnSuccess)
-            let buffer = try #require(candidate)
-            color.apply(to: buffer)
-            if cameraHLG {
-                let ambient = Data([0, 0x2f, 0xe9, 0xa0, 0x3d, 0x13, 0x40, 0x42])
-                CVBufferSetAttachment(buffer, kCVImageBufferAmbientViewingEnvironmentKey,
-                                      ambient as CFData, .shouldPropagate)
-            }
-            CVPixelBufferLockBaseAddress(buffer, [])
-            for plane in 0..<2 {
-                let base = try #require(CVPixelBufferGetBaseAddressOfPlane(buffer, plane))
-                let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
-                for row in 0..<CVPixelBufferGetHeightOfPlane(buffer, plane) {
-                    let pixels = base.advanced(by: row * stride).assumingMemoryBound(to: UInt16.self)
-                    for column in 0..<320 {
-                        let band = min(2, column * 3 / 320)
-                        let code: UInt16
-                        if plane == 0 {
-                            code = [UInt16(300), 520, 772][band]
-                        } else {
-                            let cb: [UInt16] = [440, 512, 572]
-                            let cr: [UInt16] = [590, 512, 480]
-                            code = column.isMultiple(of: 2) ? cb[band] : cr[band]
-                        }
-                        pixels[column] = code << 6
-                    }
-                }
-            }
-            CVPixelBufferUnlockBaseAddress(buffer, [])
             guard adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)) else {
                 throw writer.error ?? failure("Fixture frame refused")
             }

@@ -99,6 +99,7 @@ enum MontageComposer {
         // garder que la piste laissait l'asset se libérer à la sortie du
         // bloc — piste pendante, et le premier insertTimeRange échouait en
         // « Opération impossible » dès le clip 1, systématiquement.
+        var activeLayer: AVMutableVideoCompositionLayerInstruction?
         var loadedTracks: [URL: (asset: AVURLAsset, track: AVAssetTrack,
                                  range: CMTimeRange, size: CGSize,
                                  transform: CGAffineTransform, color: VideoColorMetadata?)] = [:]
@@ -223,16 +224,26 @@ enum MontageComposer {
                 toDuration: placement.timelineDuration
             )
 
-            let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
+            let end = CMTimeAdd(placement.timelineStart, placement.timelineDuration)
+            let layerInstruction: AVMutableVideoCompositionLayerInstruction
+            if let activeLayer, activeLayer.trackID == videoTrack.trackID,
+               cursor == placement.timelineStart, let last = instructions.last {
+                layerInstruction = activeLayer
+                last.timeRange = CMTimeRange(start: last.timeRange.start, end: end)
+            } else {
+                layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
+                activeLayer = layerInstruction
+                addInstruction(from: placement.timelineStart, to: end, layer: layerInstruction)
+            }
             layerInstruction.setTransform(
                 fillTransform(size: info.size, transform: info.transform,
                               into: renderSize, cropToFill: cropToFill,
                               cropCenter: crops[placement.clipID] ?? CropGeometry.centered),
                 at: placement.timelineStart
             )
-            cursor = CMTimeAdd(placement.timelineStart, placement.timelineDuration)
+            instructions.last?.layerInstructions = [layerInstruction]
+            cursor = end
             videoTracks[key] = (videoTrack, cursor)
-            addInstruction(from: placement.timelineStart, to: cursor, layer: layerInstruction)
         }
 
         // Piste musicale : la fenêtre exacte du montage, à partir du beat de

@@ -105,34 +105,24 @@ enum MontageUpscaler {
         }
         reader.add(videoOutput)
 
-        // LECTEUR AUDIO SÉPARÉ, et c'est délibéré. Un même AVAssetReader dont on
-        // vide entièrement une sortie avant de toucher à l'autre se bloque :
-        // il ne décode pas plus loin tant que toutes ses sorties n'avancent
-        // pas. Deux lecteurs indépendants lisent le même fichier sans se gêner.
-        var audioReader: AVAssetReader?
-        var audioOutput: AVAssetReaderTrackOutput?
-        if let audioTrack {
-            let second = try AVAssetReader(asset: asset)
-            let out = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
-            guard second.canAdd(out) else {
-                throw MontageUpscalerError.readerFailed("piste musicale refusée")
-            }
-            second.add(out)
-            audioReader = second
-            audioOutput = out
+        // Encode video independently, then mux the original edited soundtrack.
+        // No AAC packets are trimmed or interleaved by the pixel writer.
+        let videoURL = audioTrack == nil ? output : output.deletingLastPathComponent()
+            .appendingPathComponent("montage-video-\(UUID()).mov")
+        defer {
+            if videoURL != output { try? FileManager.default.removeItem(at: videoURL) }
         }
 
         // MARK: Écriture
         let writer: AVAssetWriter
-        do { writer = try AVAssetWriter(outputURL: output, fileType: .mov) }
+        do { writer = try AVAssetWriter(outputURL: videoURL, fileType: .mov) }
         catch { throw MontageUpscalerError.writerFailed(error.localizedDescription) }
 
         var completed = false
         defer {
             if !completed {
                 reader.cancelReading()
-                audioReader?.cancelReading()
-                writer.cancelWriting()
+                if writer.status == .writing { writer.cancelWriting() }
                 try? FileManager.default.removeItem(at: output)
             }
         }
@@ -164,6 +154,7 @@ enum MontageUpscaler {
                 AVVideoColorPropertiesKey: sourceColor.writerProperties,
             ])
         videoInput.expectsMediaDataInRealTime = false
+        videoInput.mediaTimeScale = try await videoTrack.load(.naturalTimeScale)
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: videoInput,
             sourcePixelBufferAttributes: [
@@ -176,24 +167,9 @@ enum MontageUpscaler {
         }
         writer.add(videoInput)
 
-        var audioInput: AVAssetWriterInput?
-        if audioOutput != nil {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
-            input.expectsMediaDataInRealTime = false
-            guard writer.canAdd(input) else {
-                throw MontageUpscalerError.writerFailed("piste musicale refusée")
-            }
-            writer.add(input)
-            audioInput = input
-        }
-
         guard reader.startReading() else {
             throw MontageUpscalerError.readerFailed(
                 reader.error?.localizedDescription ?? "démarrage refusé")
-        }
-        if let audioReader, !audioReader.startReading() {
-            throw MontageUpscalerError.readerFailed(
-                audioReader.error?.localizedDescription ?? "démarrage audio refusé")
         }
         guard writer.startWriting() else {
             throw MontageUpscalerError.writerFailed(
@@ -216,156 +192,108 @@ enum MontageUpscaler {
         let overlayCache = OverlayImageCache(overlays: overlays, size: targetSize)
         let total = max(duration.seconds, 0.001)
 
-        // AVAssetWriter interleaves its inputs. Both consumers must run at
-        // once: waiting for all video before providing any audio can deadlock
-        // when video backpressure is waiting for the first audio packets.
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                let state = UpscaleState()
-                try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                        let queue = DispatchQueue(label: "clipflow.upscale.video")
-                        videoInput.requestMediaDataWhenReady(on: queue) {
-                            while videoInput.isReadyForMoreMediaData {
-                                if state.isCancelled {
-                                    reader.cancelReading()
-                                    state.finish(cont, throwing: CancellationError())
-                                    return
-                                }
-                                guard let sample = videoOutput.copyNextSampleBuffer() else {
-                                    // Fin de piste OU échec de lecture : seul le statut
-                                    // du lecteur les distingue. Sans ce test, une
-                                    // lecture interrompue rendait un fichier partiel
-                                    // sans que rien ne le signale.
-                                    if reader.status != .completed {
-                                        state.finish(cont, throwing: MontageUpscalerError.readerFailed(
-                                            reader.error?.localizedDescription ?? "lecture interrompue"))
-                                    } else {
-                                        state.finish(cont, throwing: nil, input: videoInput)
-                                    }
-                                    return
-                                }
-                                guard let buffer = CMSampleBufferGetImageBuffer(sample) else {
-                                    state.finish(cont, throwing: MontageUpscalerError.readerFailed(
-                                        "échantillon vidéo sans image"))
-                                    return
-                                }
-                                let time = CMSampleBufferGetPresentationTimeStamp(sample)
+        let state = UpscaleState()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let queue = DispatchQueue(label: "clipflow.upscale.video")
+                videoInput.requestMediaDataWhenReady(on: queue) {
+                    while videoInput.isReadyForMoreMediaData {
+                        if state.isCancelled {
+                            reader.cancelReading()
+                            state.finish(cont, throwing: CancellationError())
+                            return
+                        }
+                        guard let sample = videoOutput.copyNextSampleBuffer() else {
+                            // Fin de piste OU échec de lecture : seul le statut
+                            // du lecteur les distingue. Sans ce test, une
+                            // lecture interrompue rendait un fichier partiel
+                            // sans que rien ne le signale.
+                            if reader.status != .completed {
+                                state.finish(cont, throwing: MontageUpscalerError.readerFailed(
+                                    reader.error?.localizedDescription ?? "lecture interrompue"))
+                            } else {
+                                writer.endSession(atSourceTime: duration)
+                                state.finish(cont, throwing: nil, input: videoInput)
+                            }
+                            return
+                        }
+                        guard let buffer = CMSampleBufferGetImageBuffer(sample) else {
+                            state.finish(cont, throwing: MontageUpscalerError.readerFailed(
+                                "échantillon vidéo sans image"))
+                            return
+                        }
+                        let time = CMSampleBufferGetPresentationTimeStamp(sample)
 
-                                var image = CIImage(cvPixelBuffer: buffer, options: imageOptions)
-                                // LANCZOS : le filtre d'agrandissement, et la seule
-                                // raison d'être de cette passe.
-                                let source = image.extent
-                                if source.width > 0, source.height > 0 {
-                                    let scale = targetSize.height / source.height
-                                    if abs(scale - 1) > 0.001,
-                                       let filter = CIFilter(name: "CILanczosScaleTransform") {
-                                        filter.setValue(image, forKey: kCIInputImageKey)
-                                        filter.setValue(scale, forKey: kCIInputScaleKey)
-                                        filter.setValue(targetSize.width / (source.width * scale),
-                                                        forKey: kCIInputAspectRatioKey)
-                                        if let scaled = filter.outputImage { image = scaled }
-                                    }
-                                }
-                                // L'ORIGINE EST RAMENÉE À ZÉRO. `render(_:to:)` fait
-                                // correspondre l'origine de l'extent au coin du tampon :
-                                // un extent décalé d'une fraction de pixel après mise à
-                                // l'échelle décalerait toute l'image.
-                                if image.extent.origin != .zero {
-                                    image = image.transformed(by: CGAffineTransform(
-                                        translationX: -image.extent.origin.x,
-                                        y: -image.extent.origin.y))
-                                }
-
-                                if let overlayImage = overlayCache.image(at: time.seconds) {
-                                    image = overlayImage.composited(over: image)
-                                }
-
-                                guard let pool = adaptor.pixelBufferPool else {
-                                    reader.cancelReading()
-                                    state.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                        "réserve de tampons indisponible"))
-                                    return
-                                }
-                                var out: CVPixelBuffer?
-                                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
-                                guard let outBuffer = out else {
-                                    reader.cancelReading()
-                                    state.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                        "tampon de sortie indisponible"))
-                                    return
-                                }
-                                // ÉTIQUETTES RECOPIÉES DE LA SOURCE sur le tampon :
-                                // l'encodeur lit d'abord celles-ci, et un tampon nu le
-                                // laisse deviner. Elles disent la même chose que
-                                // l'espace du contexte et que les réglages de
-                                // l'écrivain — les trois s'accordent, sur la valeur
-                                // lue et non sur une valeur choisie.
-                                sourceColor.apply(to: outBuffer)
-                                context.render(image, to: outBuffer,
-                                               bounds: CGRect(origin: .zero, size: targetSize),
-                                               colorSpace: sourceColorSpace)
-                                if sourceColor.isHDR {
-                                    VideoColorMetadata.copyAmbientViewingEnvironment(
-                                        from: buffer, to: outBuffer, fallback: ambientEnvironment)
-                                }
-                                guard adaptor.append(outBuffer, withPresentationTime: time) else {
-                                    reader.cancelReading()
-                                    state.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                        writer.error?.localizedDescription ?? "image refusée par l'écrivain"))
-                                    return
-                                }
-                                onProgress(min(0.99, time.seconds / total))
+                        var image = CIImage(cvPixelBuffer: buffer, options: imageOptions)
+                        // LANCZOS : le filtre d'agrandissement, et la seule
+                        // raison d'être de cette passe.
+                        let source = image.extent
+                        if source.width > 0, source.height > 0 {
+                            let scale = targetSize.height / source.height
+                            if abs(scale - 1) > 0.001,
+                               let filter = CIFilter(name: "CILanczosScaleTransform") {
+                                filter.setValue(image, forKey: kCIInputImageKey)
+                                filter.setValue(scale, forKey: kCIInputScaleKey)
+                                filter.setValue(targetSize.width / (source.width * scale),
+                                                forKey: kCIInputAspectRatioKey)
+                                if let scaled = filter.outputImage { image = scaled }
                             }
                         }
-                        state.attach(cont, on: queue)
-                    }
-                } onCancel: {
-                    state.cancel()
-                }
-            }
-            if let audioInput, let audioOutput, let audioReader {
-                group.addTask {
-                    let audioState = UpscaleState()
-                    try await withTaskCancellationHandler {
-                        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                            let queue = DispatchQueue(label: "clipflow.upscale.audio")
-                            audioInput.requestMediaDataWhenReady(on: queue) {
-                                while audioInput.isReadyForMoreMediaData {
-                                    if audioState.isCancelled {
-                                        audioReader.cancelReading()
-
-                                        audioState.finish(cont, throwing: CancellationError())
-                                        return
-                                    }
-                                    guard let sample = audioOutput.copyNextSampleBuffer() else {
-
-                                        if audioReader.status == .completed {
-                                            audioState.finish(cont, throwing: nil, input: audioInput)
-                                        } else {
-                                            audioState.finish(cont, throwing: MontageUpscalerError.readerFailed(
-                                                audioReader.error?.localizedDescription ?? "lecture de la musique interrompue"))
-                                        }
-                                        return
-                                    }
-                                    guard audioInput.append(sample) else {
-
-                                        audioState.finish(cont, throwing: MontageUpscalerError.writerFailed(
-                                            writer.error?.localizedDescription ?? "écriture de la musique refusée"))
-                                        return
-                                    }
-                                }
-                            }
-                            audioState.attach(cont, on: queue)
+                        // L'ORIGINE EST RAMENÉE À ZÉRO. `render(_:to:)` fait
+                        // correspondre l'origine de l'extent au coin du tampon :
+                        // un extent décalé d'une fraction de pixel après mise à
+                        // l'échelle décalerait toute l'image.
+                        if image.extent.origin != .zero {
+                            image = image.transformed(by: CGAffineTransform(
+                                translationX: -image.extent.origin.x,
+                                y: -image.extent.origin.y))
                         }
-                    } onCancel: {
-                        audioState.cancel()
+
+                        if let overlayImage = overlayCache.image(at: time.seconds) {
+                            image = overlayImage.composited(over: image)
+                        }
+
+                        guard let pool = adaptor.pixelBufferPool else {
+                            reader.cancelReading()
+                            state.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                "réserve de tampons indisponible"))
+                            return
+                        }
+                        var out: CVPixelBuffer?
+                        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
+                        guard let outBuffer = out else {
+                            reader.cancelReading()
+                            state.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                "tampon de sortie indisponible"))
+                            return
+                        }
+                        // ÉTIQUETTES RECOPIÉES DE LA SOURCE sur le tampon :
+                        // l'encodeur lit d'abord celles-ci, et un tampon nu le
+                        // laisse deviner. Elles disent la même chose que
+                        // l'espace du contexte et que les réglages de
+                        // l'écrivain — les trois s'accordent, sur la valeur
+                        // lue et non sur une valeur choisie.
+                        sourceColor.apply(to: outBuffer)
+                        context.render(image, to: outBuffer,
+                                       bounds: CGRect(origin: .zero, size: targetSize),
+                                       colorSpace: sourceColorSpace)
+                        if sourceColor.isHDR {
+                            VideoColorMetadata.copyAmbientViewingEnvironment(
+                                from: buffer, to: outBuffer, fallback: ambientEnvironment)
+                        }
+                        guard adaptor.append(outBuffer, withPresentationTime: time) else {
+                            reader.cancelReading()
+                            state.finish(cont, throwing: MontageUpscalerError.writerFailed(
+                                writer.error?.localizedDescription ?? "image refusée par l'écrivain"))
+                            return
+                        }
+                        onProgress(min(0.99, time.seconds / total))
                     }
                 }
+                state.attach(cont, on: queue)
             }
-            // next() throws immediately on a failed producer. Exiting the group
-            // cancels its peer, whose continuation is explicitly resumed.
-            while let _ = try await group.next() { }
+        } onCancel: {
+            state.cancel()
         }
 
         try Task.checkCancellation()
@@ -373,15 +301,33 @@ enum MontageUpscaler {
             throw MontageUpscalerError.writerFailed(
                 writer.error?.localizedDescription ?? "session d'ecriture interrompue")
         }
-        // Keep the source's presentation boundary. AAC packets can extend
-        // past the final edit even when the visible timeline ends earlier.
-        writer.endSession(atSourceTime: duration)
         await writer.finishWriting()
         try Task.checkCancellation()
         guard writer.status == .completed else {
             throw MontageUpscalerError.writerFailed(
                 writer.error?.localizedDescription ?? "fichier incomplet")
         }
+        if let audioTrack {
+            let videoAsset = AVURLAsset(url: videoURL)
+            guard let rendered = try await videoAsset.loadTracks(withMediaType: .video).first else {
+                throw MontageUpscalerError.noVideoTrack
+            }
+            let composition = AVMutableComposition()
+            for sourceTrack in [rendered, audioTrack] {
+                guard let target = composition.addMutableTrack(withMediaType: sourceTrack.mediaType,
+                        preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                    throw MontageUpscalerError.writerFailed("piste de montage indisponible")
+                }
+                let range = try await sourceTrack.load(.timeRange)
+                try target.insertTimeRange(range, of: sourceTrack, at: range.start)
+                target.preferredTransform = try await sourceTrack.load(.preferredTransform)
+            }
+            guard let mux = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+                throw MontageUpscalerError.writerFailed("assemblage audio-vidéo indisponible")
+            }
+            try await mux.export(to: output, as: .mov)
+        }
+        try Task.checkCancellation()
         completed = true
         onProgress(1)
         return output
