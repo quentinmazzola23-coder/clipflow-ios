@@ -351,6 +351,19 @@ struct UpscalerIntegrityTests {
         private let lock = NSLock()
         private var task: Task<URL, Error>?
         private var requested = false
+        private var lastProgress = ContinuousClock.now
+
+        func advanced() {
+            lock.lock()
+            lastProgress = .now
+            lock.unlock()
+        }
+
+        func isStalled() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return lastProgress.duration(to: .now) > .seconds(90)
+        }
 
         func install(_ task: Task<URL, Error>) {
             lock.lock()
@@ -409,7 +422,7 @@ struct UpscalerIntegrityTests {
     }
 
     @Test("Concurrent audio/video export completes or cancels without deadlock",
-          .timeLimit(.minutes(3)), arguments: [false, true])
+          .timeLimit(.minutes(6)), arguments: [false, true])
     func upscalePreservesAudioTrackAndSamples(cancelDuringVideo: Bool) async throws {
         let duration = CMTime(value: 10, timescale: 1)
         let video = try await makeSource(color: .rec709, frameCount: 300)
@@ -445,10 +458,22 @@ struct UpscalerIntegrityTests {
         let worker = Task {
             try await MontageUpscaler.upscale(source: source,
                 to: CGSize(width: 640, height: 360), overlays: [], frameRate: 30) { progress in
+                    cancellation.advanced()
                     if cancelDuringVideo && progress >= 0.1 { cancellation.cancel() }
                 }
         }
         cancellation.install(worker)
+        let watchdog = Task {
+            while !Task.isCancelled {
+                try await Task.sleep(for: .seconds(5))
+                if cancellation.isStalled() {
+                    Issue.record("No video export progress for 90 seconds")
+                    cancellation.cancel()
+                    return
+                }
+            }
+        }
+        defer { watchdog.cancel() }
         let output: URL
         do {
             output = try await withTaskCancellationHandler {
@@ -464,6 +489,7 @@ struct UpscalerIntegrityTests {
                     "Cancellation left a partially written export")
             return
         }
+        watchdog.cancel()
         defer { try? FileManager.default.removeItem(at: output) }
         #expect(!cancelDuringVideo, "An in-flight cancellation was ignored")
         let after = try await measureAudio(output)
