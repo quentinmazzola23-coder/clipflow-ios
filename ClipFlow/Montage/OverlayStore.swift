@@ -77,6 +77,7 @@ enum OverlayStore {
                             height: max(1, (pixels.height * factor).rounded()))
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
+        format.preferredRange = .standard
         format.opaque = false // la transparence d'un logo doit survivre
         let upright = UIGraphicsImageRenderer(size: target, format: format).image { _ in
             image.draw(in: CGRect(origin: .zero, size: target))

@@ -229,7 +229,7 @@ struct UpscalerIntegrityTests {
     }
 
     @Test("The full montage keeps the clip colors outside the logo",
-          .timeLimit(.minutes(3)), arguments: ["sdr", "hlg"])
+          .timeLimit(.minutes(3)), arguments: ["sdr", "hlg", "pq"])
     func montageLogoPreservesBackground(label: String) async throws {
         let color = RenderColorProfile.resolve(colorimetry: label, requestedCodec: "hevc").metadata
         let source = try await makeSource(color: color)
@@ -242,10 +242,12 @@ struct UpscalerIntegrityTests {
         }
         try makeMusic(at: music, duration: 1)
         let logoImage = UIGraphicsImageRenderer(size: CGSize(width: 60, height: 24)).image { context in
-            UIColor.white.setFill()
+            UIColor(red: 249 / 255.0, green: 242 / 255.0, blue: 232 / 255.0, alpha: 1).setFill()
             context.fill(CGRect(x: 0, y: 0, width: 60, height: 24))
         }
-        try #require(logoImage.pngData()).write(to: logo)
+        let imported = OverlayStore.url(forImageNamed: try OverlayStore.saveImage(logoImage))
+        defer { try? FileManager.default.removeItem(at: imported) }
+        try FileManager.default.copyItem(at: imported, to: logo)
 
         let clipDuration = CMTime(value: 2, timescale: 5)
         let totalDuration = CMTimeMultiply(clipDuration, multiplier: 2)
@@ -285,6 +287,7 @@ struct UpscalerIntegrityTests {
         }
         let logoPixel = try await patches(branded, yFraction: 0.25)[0]
         let samePixel = try await patches(clean, yFraction: 0.25)[0]
+        checkCream(logoPixel, label: label)
         #expect(logoPixel.0 > samePixel.0 + 60, "The overlay is visible in the output")
 
         let result = AVURLAsset(url: branded)
@@ -304,7 +307,7 @@ struct UpscalerIntegrityTests {
     }
 
     @Test("System export preserves 64 short cuts, the overlay, colors and soundtrack",
-          .timeLimit(.minutes(5)), arguments: ["sdr", "hlg"])
+          .timeLimit(.minutes(5)), arguments: ["sdr", "hlg", "pq"])
     func systemExportAfterWriterFailure(label: String) async throws {
         let color = RenderColorProfile.resolve(colorimetry: label, requestedCodec: "hevc").metadata
         let source = try await makeSource(color: color)
@@ -331,10 +334,12 @@ struct UpscalerIntegrityTests {
         let logo = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
         defer { try? FileManager.default.removeItem(at: logo) }
         let logoImage = UIGraphicsImageRenderer(size: CGSize(width: 60, height: 24)).image { context in
-            UIColor.white.setFill()
+            UIColor(red: 249 / 255.0, green: 242 / 255.0, blue: 232 / 255.0, alpha: 1).setFill()
             context.fill(CGRect(x: 0, y: 0, width: 60, height: 24))
         }
-        try #require(logoImage.pngData()).write(to: logo)
+        let imported = OverlayStore.url(forImageNamed: try OverlayStore.saveImage(logoImage))
+        defer { try? FileManager.default.removeItem(at: imported) }
+        try FileManager.default.copyItem(at: imported, to: logo)
         let overlay = ResolvedOverlay(kind: .image, text: "", imageURL: logo,
                                       centerX: 1.0 / 6, centerY: 0.25, opacity: 1, relativeWidth: 0.18,
                                       start: .zero, duration: total, stackOrder: 0)
@@ -361,6 +366,7 @@ struct UpscalerIntegrityTests {
             #expect(abs(src.2 - dst.2) < 16)
         }
         let logoPatch = try await patches(finished, yFraction: 0.25)[0]
+        checkCream(logoPatch, label: label)
         #expect(logoPatch.0 > before[0].0 + 60)
     }
 
@@ -379,6 +385,14 @@ struct UpscalerIntegrityTests {
             Issue.record("Cancelled upscale returned successfully")
         } catch is CancellationError { }
         #expect(!FileManager.default.fileExists(atPath: expectedOutput.path))
+    }
+
+    // Limited-range 10-bit luma. Warm off-white should sit just below
+    // graphics white (940 SDR, 721 HLG, 573 PQ), retaining its warm chroma.
+    private func checkCream(_ patch: (Double, Double, Double), label: String) {
+        let expected = label == "hlg" ? 705.0 : label == "pq" ? 562.0 : 895.0
+        #expect(abs(patch.0 - expected) < 24, "Imported cream luma: \(patch.0), target \(expected) for \(label)")
+        #expect(patch.1 < patch.2, "Cream hue lost in \(label)")
     }
 
     private func makeMusic(at url: URL, duration: Double) throws {

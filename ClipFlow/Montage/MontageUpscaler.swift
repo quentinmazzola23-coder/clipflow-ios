@@ -97,8 +97,9 @@ enum MontageUpscaler {
             throw MontageUpscalerError.noVideoTrack
         }
         let color = VideoColorMetadata(formatDescriptions: try await track.load(.formatDescriptions))
-        let cache = OverlayImageCache(overlays: overlays, size: size)
-        let context = CIContext(options: [.cacheIntermediates: false, .workingFormat: CIFormat.RGBAh])
+        let cache = OverlayImageCache(overlays: overlays, size: size, color: color)
+        let context = CIContext(options: [.cacheIntermediates: false, .workingFormat: CIFormat.RGBAh,
+                                          .workingColorSpace: OverlayImageCache.linearRGB])
         let video = AVMutableVideoComposition(asset: asset, applyingCIFiltersWithHandler: { request in
             let extent = request.sourceImage.extent
             let origin = CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
@@ -290,7 +291,7 @@ enum MontageUpscaler {
         var contextOptions: [CIContextOption: Any] = [.useSoftwareRenderer: false,
                                                      .cacheIntermediates: false,
                                                      .workingFormat: CIFormat.RGBAh]
-        contextOptions[.workingColorSpace] = sourceColorSpace
+        contextOptions[.workingColorSpace] = OverlayImageCache.linearRGB
         contextOptions[.outputColorSpace] = sourceColorSpace
         let context = CIContext(options: contextOptions)
         // AVAssetReader delivers wide-color RGB for SDR. Tell Core Image how
@@ -298,7 +299,7 @@ enum MontageUpscaler {
         // attachment. For HDR, retain the decoder's YCbCr attachments.
         let imageOptions: [CIImageOption: Any] = sourceColor.isHDR
             ? [.toneMapHDRtoSDR: false] : [.colorSpace: sourceColorSpace]
-        let overlayCache = OverlayImageCache(overlays: overlays, size: targetSize)
+        let overlayCache = OverlayImageCache(overlays: overlays, size: targetSize, color: sourceColor)
         let total = max(duration.seconds, 0.001)
 
         // AVAssetWriter interleaves its inputs. Both consumers must run at
@@ -592,7 +593,21 @@ private final class OverlayImageCache: @unchecked Sendable {
     private var cachedLayers: [Int] = []
     private var cachedImage: CIImage?
 
-    init(overlays: [ResolvedOverlay], size: CGSize) {
+    static let linearRGB = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+    private let graphicsWhite: CGFloat
+
+    init(overlays: [ResolvedOverlay], size: CGSize, color: VideoColorMetadata) {
+        // BT.2408 diffuse graphics white, expressed in the output signal.
+        // Convert once to the same linear space used for alpha compositing.
+        let signal: CGFloat = color.transferFunction == AVVideoTransferFunction_ITU_R_2100_HLG ? 0.75 : 0.5807
+        if color.isHDR, let space = color.colorSpace,
+           let white = CGColor(colorSpace: space, components: [signal, signal, signal, 1]),
+           let linear = white.converted(to: Self.linearRGB, intent: .relativeColorimetric, options: nil),
+           let level = linear.components?.first, level.isFinite, level > 0 {
+            graphicsWhite = level
+        } else {
+            graphicsWhite = 1
+        }
         self.overlays = overlays.sorted { $0.stackOrder < $1.stackOrder }
         self.size = size
     }
@@ -648,6 +663,12 @@ private final class OverlayImageCache: @unchecked Sendable {
             parent.render(in: ctx.cgContext)
         }
         guard let cgImage = uiImage.cgImage else { return nil }
-        return CIImage(cgImage: cgImage)
+        let image = CIImage(cgImage: cgImage)
+        guard graphicsWhite != 1 else { return image }
+        return image.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: graphicsWhite, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: graphicsWhite, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: graphicsWhite, w: 0)
+        ])
     }
 }
