@@ -7,6 +7,8 @@
 
 import Testing
 import SwiftData
+import Foundation
+import PhotosUI
 import CoreMedia
 @testable import ClipFlow
 
@@ -88,5 +90,84 @@ struct PersistenceTests {
         let data = CategoryGroup.encode(groups)
         let decoded = CategoryGroup.decode(data)
         #expect(decoded == groups)
+    }
+
+    @Test func interruptedImportRestoresSelectionOrderAndCompletedFilesFromDisk() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("resume.store")
+        let fixture = try await SyntheticVideoFactory.makeClip(fps: 30, frames: 6)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        var files: [URL] = []
+        defer { for file in files { try? FileManager.default.removeItem(at: file) } }
+        func openStore() throws -> ModelContainer {
+            try ModelContainer(for: ClipProject.self, Rush.self, Passage.self, MusicTrack.self, OverlayLayer.self,
+                               configurations: ModelConfiguration(url: url, cloudKitDatabase: .none))
+        }
+        let ids = ["first", "offline", "third"]
+        do {
+            let container = try openStore()
+            let context = container.mainContext
+            let project = ClipProject(name: "Reprise")
+            context.insert(project)
+            try context.save()
+            let controller = ImportController { entry, provider in
+                #expect(provider != nil)
+                guard entry.assetID != "offline" else { throw URLError(.notConnectedToInternet) }
+                let destination = entry.destination(extension: "mov")
+                files.append(destination)
+                try FileManager.default.copyItem(at: fixture, to: destination)
+                return try await PhotoImporter.importSingle(entry, item: nil)
+            }
+            try controller.start(items: ids.map { PhotosPickerItem(itemIdentifier: $0) },
+                                 project: project, context: context)
+            #expect(try PendingImportBatch(project: project).entries.map(\.assetID) == ids.map(Optional.some))
+            await controller.waitUntilIdle(project)
+            #expect(project.rushes.count == 2)
+            let pending = try PendingImportBatch(project: project)
+            #expect(pending.total == 3)
+            let remaining = try #require(pending.entries.first)
+            #expect(pending.entries.count == 1 && remaining.assetID == "offline")
+            // Copie terminée, processus tué avant la sauvegarde des métadonnées.
+            let destination = remaining.destination(extension: "mov")
+            files.append(destination)
+            try FileManager.default.copyItem(at: fixture, to: destination)
+        }
+        let reopened = try openStore()
+        let context = reopened.mainContext
+        let project = try #require(context.fetch(FetchDescriptor<ClipProject>()).first)
+        var retried: [String] = []
+        let controller = ImportController { entry, provider in
+            #expect(provider == nil)
+            retried.append(entry.assetID ?? "")
+            return try await PhotoImporter.importSingle(entry, item: provider)
+        }
+        controller.resumePending(context: context)
+        controller.resumePending(context: context)
+        await controller.waitUntilIdle(project)
+        #expect(retried == ["offline"])
+        #expect(project.pendingImportData == nil)
+        #expect(project.rushes.sorted { $0.orderIndex < $1.orderIndex }.compactMap(\.assetIdentifier) == ids)
+        #expect(project.rushes.allSatisfy { $0.durationValue > 0 && $0.fileSizeBytes > 0 })
+    }
+
+    @Test func cancelledImportIsNotScheduledOnRelaunch() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let project = ClipProject(name: "Annulation")
+        context.insert(project)
+        try context.save()
+        let controller = ImportController { _, _ in
+            Issue.record("Un import annulé ne doit pas démarrer")
+            throw CancellationError()
+        }
+        try controller.start(items: [PhotosPickerItem(itemIdentifier: "cancelled")],
+                             project: project, context: context)
+        try controller.cancel(project, context: context)
+        controller.resumePending(context: context)
+        await Task.yield()
+        #expect(project.pendingImportData == nil)
+        #expect(project.rushes.isEmpty)
     }
 }

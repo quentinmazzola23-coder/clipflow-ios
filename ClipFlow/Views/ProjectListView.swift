@@ -257,6 +257,10 @@ struct ProjectListView: View {
             blockedMessage = reason
             return
         }
+        if project.pendingImportData != nil {
+            do { try ImportController.shared.cancel(project, context: modelContext) }
+            catch { blockedMessage = error.localizedDescription; return }
+        }
         // Les passages de ce projet quittent la file AVANT la suppression :
         // leurs identifiants survivraient sinon à des entités détruites.
         RenderQueueController.shared.forget(

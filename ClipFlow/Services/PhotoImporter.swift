@@ -26,7 +26,7 @@ struct VideoFileTransfer: Transferable {
         } importing: { received in
             // L'URL reçue est temporaire : copie immédiate vers un emplacement
             // contrôlé par l'app. Nom unique pour éviter les collisions.
-            let destination = StorageManager.sourcesDirectory
+            let destination = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString)
                 .appendingPathExtension(received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension)
             try FileManager.default.copyItem(at: received.file, to: destination)
@@ -82,45 +82,52 @@ struct ImportProgress: Sendable {
 
 final class PhotoImporter {
 
-    /// Importe UN élément du picker. L'appelant intègre chaque rush au fur et à
-    /// mesure : une interruption (appel, fermeture) ne perd que l'élément en
-    /// cours, et la re-sélection est dédupliquée par identifiant PhotoKit.
-    static func importSingle(_ item: PhotosPickerItem, pickOrder: Int) async throws -> ImportedRushInfo {
-        let displayName = item.itemIdentifier ?? "vidéo \(pickOrder + 1)"
-
-        // VOIE PRINCIPALE : transfert par fichier via PhotosPicker.
-        var transferredURL: URL?
+    /// Le fichier temporaire n'est publié dans Sources qu'une fois complet.
+    /// Son préfixe stable permet de le retrouver après un arrêt avant la sauvegarde SwiftData.
+    static func importSingle(_ entry: PendingRush, item: PhotosPickerItem?) async throws -> ImportedRushInfo {
+        let fm = FileManager.default
+        let source: URL
+        if let staged = try entry.stagedSource() {
+            source = staged
+        } else {
+            var temporary: URL?
+            if let item {
+                temporary = try? await item.loadTransferable(type: VideoFileTransfer.self)?.url
+            }
+            defer { if let temporary { try? fm.removeItem(at: temporary) } }
+            try Task.checkCancellation()
+            if temporary == nil {
+                guard let identifier = entry.assetID else {
+                    throw ImportError.transferFailed("vidéo \(entry.pickOrder + 1) sans identifiant Photos")
+                }
+                if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
+                    _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                }
+                try Task.checkCancellation()
+                temporary = try await copyViaPhotoKit(assetIdentifier: identifier)
+            }
+            guard let file = temporary else { throw ImportError.transferFailed("vidéo \(entry.pickOrder + 1)") }
+            try Task.checkCancellation()
+            source = entry.destination(extension: file.pathExtension)
+            try fm.moveItem(at: file, to: source)
+            StorageManager.excludeFromBackup(source)
+        }
+        var info: ImportedRushInfo
         do {
-            transferredURL = try await item.loadTransferable(type: VideoFileTransfer.self)?.url
+            info = try await extractMetadata(from: source, pickOrder: entry.pickOrder)
         } catch {
-            // `CoreTransferable.TransferableSupportError` : le picker n'a pas su
-            // fournir la vidéo (type non conforme à `.movie`, ou original
-            // absent de l'appareil). Ce n'est PAS un échec définitif — voir la
-            // voie de secours ci-dessous.
-            transferredURL = nil
+            if !Task.isCancelled { try? fm.removeItem(at: source) }
+            throw error
         }
-
-        // VOIE DE SECOURS : PhotoKit directement.
-        //
-        // Constaté sur une importation réelle : 9 vidéos sur 24 échouaient avec
-        // `TransferableSupportError erreur 0`, sans motif exploitable. PhotoKit
-        // accède aux mêmes fichiers avec, en plus, le TÉLÉCHARGEMENT iCloud
-        // (`isNetworkAccessAllowed`) que le picker ne déclenche pas toujours.
-        if transferredURL == nil, let identifier = item.itemIdentifier {
-            transferredURL = try? await copyViaPhotoKit(assetIdentifier: identifier)
-        }
-
-        guard let sourceURL = transferredURL else {
-            throw ImportError.transferFailed(displayName)
-        }
-        var info = try await extractMetadata(from: sourceURL, pickOrder: pickOrder)
-        info.assetIdentifier = item.itemIdentifier
-        // Date de capture PHAsset si l'accès Photos en lecture est accordé.
+        info.assetIdentifier = entry.assetID
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        if let id = item.itemIdentifier, status == .authorized || status == .limited {
-            let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
-            if let asset = fetch.firstObject {
-                info.captureDate = asset.creationDate
+        if let id = entry.assetID, status == .authorized || status == .limited,
+           let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject {
+            info.captureDate = asset.creationDate
+            if let resource = PHAssetResource.assetResources(for: asset).first(where: {
+                $0.type == .fullSizeVideo || $0.type == .video
+            }) {
+                info.originalFilename = resource.originalFilename
             }
         }
         return info
@@ -146,7 +153,7 @@ final class PhotoImporter {
         }
 
         let ext = (resource.originalFilename as NSString).pathExtension
-        let destination = StorageManager.sourcesDirectory
+        let destination = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension(ext.isEmpty ? "mov" : ext)
 

@@ -64,6 +64,9 @@ final class ClipProject {
     /// ouverture — après, c'est une intrusion.
     var didAutoOpenPicker: Bool = false
 
+    /// File d’import de ce projet, enregistrée avant tout transfert Photos.
+    var pendingImportData: Data?
+
     /// Derniere position de la tete de lecture, en centiemes de seconde de
     /// temps GLOBAL de timeline. -1 = jamais posee.
     ///

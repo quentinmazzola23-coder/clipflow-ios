@@ -1,14 +1,3 @@
-//
-//  ImportController.swift
-//  ClipFlow
-//
-//  Importation en service PARTAGÉ : la tâche survit à la navigation (quitter
-//  l'éditeur pendant un import est sûr, la bannière réapparaît au retour).
-//  Chaque rush est intégré et sauvegardé dès son arrivée ; doublons ignorés
-//  (identifiant PhotoKit, ou taille+durée+dimensions quand l'identifiant
-//  manque). Ordre = ordre de sélection dans le picker.
-//
-
 import Foundation
 import SwiftUI
 import SwiftData
@@ -16,67 +5,169 @@ import PhotosUI
 import AudioToolbox
 import UIKit
 
-@MainActor
-@Observable
-final class ImportController {
+struct PendingRush: Codable, Identifiable {
+    var id = UUID()
+    let assetID: String?
+    let pickOrder: Int
+    let timelineOrder: Int
 
-    static let shared = ImportController()
-
-    private(set) var progress: ImportProgress?
-    private(set) var startedAt: Date?
-    private(set) var lastErrors: [String] = []
-    /// Incrémenté à chaque fin d'importation — déclencheur d'interface.
-    private(set) var completionToken = 0
-
-    private var task: Task<Void, Never>?
-    var isRunning: Bool { task != nil }
-
-    private init() {}
-
-    func cancel() {
-        task?.cancel()
+    func destination(extension ext: String) -> URL {
+        StorageManager.sourcesDirectory.appendingPathComponent(id.uuidString)
+            .appendingPathExtension(ext.isEmpty ? "mov" : ext)
     }
 
-    func start(items: [PhotosPickerItem], project: ClipProject, context: ModelContext) {
-        guard task == nil, !items.isEmpty else { return }
-        startedAt = .now
-        lastErrors = []
-        task = Task {
-            var errors: [String] = []
-            for (index, item) in items.enumerated() {
-                if Task.isCancelled { break }
-                progress = ImportProgress(
-                    completed: index, total: items.count,
-                    currentName: "vidéo \(index + 1)", errors: errors
-                )
-                do {
-                    let info = try await PhotoImporter.importSingle(item, pickOrder: index)
-                    integrate(info, into: project, context: context)
-                } catch is CancellationError {
-                    break
-                } catch {
-                    errors.append("Vidéo \(index + 1) : \(error.localizedDescription)")
-                }
-            }
-            progress = ImportProgress(
-                completed: items.count, total: items.count,
-                currentName: "", errors: errors
-            )
-            project.updatedAt = .now
-            try? context.save()
-            lastErrors = errors
-            // Signal de fin : son système + haptique de succès.
-            AudioServicesPlaySystemSound(1001)
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            completionToken += 1
-            progress = nil
-            startedAt = nil
-            task = nil
+    func stagedSource() throws -> URL? {
+        try FileManager.default.contentsOfDirectory(at: StorageManager.sourcesDirectory,
+            includingPropertiesForKeys: nil).first { $0.deletingPathExtension().lastPathComponent == id.uuidString }
+    }
+
+    func discardStagedSource() {
+        if let source = try? stagedSource() { try? FileManager.default.removeItem(at: source) }
+    }
+}
+
+struct PendingImportBatch: Codable {
+    var total = 0
+    var entries: [PendingRush] = []
+
+    init(project: ClipProject) throws {
+        if let data = project.pendingImportData {
+            self = try JSONDecoder().decode(Self.self, from: data)
         }
     }
 
+    func store(in project: ClipProject) throws {
+        project.pendingImportData = entries.isEmpty ? nil : try JSONEncoder().encode(self)
+    }
+}
+
+@MainActor
+@Observable
+final class ImportController {
+    static let shared = ImportController()
+    typealias Loader = (PendingRush, PhotosPickerItem?) async throws -> ImportedRushInfo
+
+    struct Status {
+        var progress: ImportProgress?
+        var startedAt: Date?
+        var errors: [String] = []
+        var completion = 0
+    }
+
+    private var statuses: [PersistentIdentifier: Status] = [:]
+    @ObservationIgnored private var tasks: [PersistentIdentifier: Task<Void, Never>] = [:]
+    @ObservationIgnored private var providers: [UUID: PhotosPickerItem] = [:]
+    private let load: Loader
+
+    init(load: @escaping Loader = PhotoImporter.importSingle) { self.load = load }
+
+    func status(for project: ClipProject) -> Status {
+        statuses[project.persistentModelID] ?? Status()
+    }
+
+    func start(items: [PhotosPickerItem], project: ClipProject, context: ModelContext) throws {
+        guard !items.isEmpty else { return }
+        var batch = try PendingImportBatch(project: project)
+        var known = Set(batch.entries.compactMap(\.assetID))
+        var order = max(project.rushes.map(\.orderIndex).max() ?? -1,
+                        batch.entries.map(\.timelineOrder).max() ?? -1) + 1
+        var live: [UUID: PhotosPickerItem] = [:]
+        for item in items {
+            if let id = item.itemIdentifier, !known.insert(id).inserted {
+                if let entry = batch.entries.first(where: { $0.assetID == id }) { live[entry.id] = item }
+                continue
+            }
+            let entry = PendingRush(assetID: item.itemIdentifier, pickOrder: batch.total, timelineOrder: order)
+            batch.entries.append(entry)
+            live[entry.id] = item
+            batch.total += 1
+            order += 1
+        }
+        let previous = project.pendingImportData
+        try batch.store(in: project)
+        do { try context.save() } catch { project.pendingImportData = previous; throw error }
+        providers.merge(live) { _, fresh in fresh }
+        resume(project, context: context)
+    }
+
+    func resumePending(context: ModelContext) {
+        let pending = FetchDescriptor<ClipProject>(predicate: #Predicate { $0.pendingImportData != nil })
+        guard let projects = try? context.fetch(pending) else { return }
+        for project in projects { resume(project, context: context) }
+    }
+
+    func resume(_ project: ClipProject, context: ModelContext) {
+        let key = project.persistentModelID
+        guard project.pendingImportData != nil, tasks[key] == nil else { return }
+        statuses[key, default: Status()].startedAt = .now
+        tasks[key] = Task { await run(project, key: key, context: context) }
+    }
+
+    /// Enregistre l'abandon avant d'arrêter le transfert en cours.
+    func cancel(_ project: ClipProject, context: ModelContext) throws {
+        let key = project.persistentModelID
+        let entries = try PendingImportBatch(project: project).entries
+        let previous = project.pendingImportData
+        project.pendingImportData = nil
+        do { try context.save() } catch { project.pendingImportData = previous; throw error }
+        tasks.removeValue(forKey: key)?.cancel()
+        statuses.removeValue(forKey: key)
+        for entry in entries {
+            providers.removeValue(forKey: entry.id)
+            entry.discardStagedSource()
+        }
+    }
+
+    func waitUntilIdle(_ project: ClipProject) async {
+        await tasks[project.persistentModelID]?.value
+    }
+
+    private func run(_ project: ClipProject, key: PersistentIdentifier, context: ModelContext) async {
+        var attempted = Set<UUID>()
+        var errors: [String] = []
+        do {
+            while !Task.isCancelled {
+                let batch = try PendingImportBatch(project: project)
+                guard let entry = batch.entries.first(where: { !attempted.contains($0.id) }) else { break }
+                attempted.insert(entry.id)
+                statuses[key, default: Status()].progress = ImportProgress(
+                    completed: batch.total - batch.entries.count, total: batch.total,
+                    currentName: "vidéo \(entry.pickOrder + 1)", errors: errors)
+                let info: ImportedRushInfo
+                do {
+                    info = try await load(entry, providers[entry.id])
+                } catch {
+                    if Task.isCancelled { entry.discardStagedSource(); return }
+                    errors.append("Vidéo \(entry.pickOrder + 1) : \(error.localizedDescription)")
+                    continue
+                }
+                if Task.isCancelled { entry.discardStagedSource(); return }
+                // D'autres sélections peuvent avoir été ajoutées pendant le téléchargement.
+                var current = try PendingImportBatch(project: project)
+                current.entries.removeAll { $0.id == entry.id }
+                let inserted = integrate(info, order: entry.timelineOrder, into: project, context: context)
+                try current.store(in: project)
+                project.updatedAt = .now
+                // Le rush et le retrait de sa tâche sont validés dans la même transaction.
+                do { try context.save() } catch { context.rollback(); throw error }
+                if !inserted { entry.discardStagedSource() }
+                providers.removeValue(forKey: entry.id)
+            }
+        } catch { errors.append(error.localizedDescription) }
+        guard !Task.isCancelled else { return }
+        if errors.isEmpty && project.pendingImportData == nil {
+            AudioServicesPlaySystemSound(1001)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        }
+        statuses[key, default: Status()].progress = nil
+        statuses[key, default: Status()].startedAt = nil
+        statuses[key, default: Status()].errors = errors
+        statuses[key, default: Status()].completion += 1
+        tasks.removeValue(forKey: key)
+    }
+
     /// Intègre un rush importé (dédupliqué). Persistance immédiate.
-    private func integrate(_ info: ImportedRushInfo, into project: ClipProject, context: ModelContext) {
+    private func integrate(_ info: ImportedRushInfo, order: Int, into project: ClipProject, context: ModelContext) -> Bool {
         // Doublon : identifiant PhotoKit, ou repli taille+durée+dimensions
         // quand le picker n'a pas fourni d'identifiant.
         // Un rush EN SURSIS ne compte pas comme doublon : le réimporter juste
@@ -93,15 +184,10 @@ final class ImportController {
                 && existing.width == info.width
                 && existing.height == info.height
         }
-        if isDuplicate {
-            try? FileManager.default.removeItem(
-                at: StorageManager.url(forSourceRelativePath: info.localRelativePath)
-            )
-            return
-        }
+        if isDuplicate { return false }
 
         let rush = Rush()
-        rush.orderIndex = (project.rushes.map(\.orderIndex).max() ?? -1) + 1
+        rush.orderIndex = order
         rush.assetIdentifier = info.assetIdentifier
         rush.originalFilename = info.originalFilename
         rush.captureDate = info.captureDate
@@ -121,6 +207,6 @@ final class ImportController {
         rush.availability = .offlineReady
         rush.project = project
         context.insert(rush)
-        try? context.save() // reprise possible après interruption
+        return true
     }
 }

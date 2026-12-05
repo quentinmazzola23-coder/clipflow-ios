@@ -1,4 +1,4 @@
-﻿//
+//
 //  ProjectEditorView.swift
 //  ClipFlow
 //
@@ -32,6 +32,7 @@ struct ProjectEditorView: View {
     /// L'ouverture automatique ne se produit qu'une fois par apparition.
     @State private var autoPickerLaunched = false
     private var importer: ImportController { ImportController.shared }
+    private var importStatus: ImportController.Status { importer.status(for: project) }
 
     /// Segments MÉMOÏSÉS : reconstruits uniquement quand les rushes changent
     /// (import, suppression) — plus de tri + projection à chaque tick de lecture.
@@ -511,7 +512,8 @@ struct ProjectEditorView: View {
             selection: $pickerItems,
             selectionBehavior: .default,     // sélection rapide par glissement
             matching: .videos,
-            preferredItemEncoding: .current
+            preferredItemEncoding: .current,
+            photoLibrary: .shared()
         )
         .alert("ClipFlow", isPresented: Binding(
             get: { errorMessage != nil },
@@ -522,19 +524,19 @@ struct ProjectEditorView: View {
             Text(errorMessage ?? "")
         }
         .task { await retryMissingCaches() }
-        .onChange(of: importer.progress?.completed) { _, _ in
+        .onChange(of: importStatus.progress?.completed) { _, _ in
             // Les rushes apparaissent au fil de l'importation.
             rebuildSegments()
         }
-        .onChange(of: importer.completionToken) { _, _ in
+        .onChange(of: importStatus.completion) { _, _ in
             rebuildSegments()
             proposeOutputFormatIfUseful()
             seekCounter += 1
             seek = ProgrammaticSeek(token: seekCounter, time: playhead)
             playback.load(rush: currentRush)
-            if !importer.lastErrors.isEmpty {
-                errorMessage = "Importation terminée avec \(importer.lastErrors.count) erreur(s) :\n"
-                    + importer.lastErrors.prefix(5).joined(separator: "\n")
+            if !importStatus.errors.isEmpty {
+                errorMessage = "Importation en attente avec \(importStatus.errors.count) erreur(s) :\n"
+                    + importStatus.errors.prefix(5).joined(separator: "\n")
             }
         }
         .onAppear {
@@ -596,7 +598,7 @@ struct ProjectEditorView: View {
     private var playerArea: some View {
         ZStack {
             PlayerLayerView(player: playback.player)
-            if project.visibleRushes.isEmpty && importer.progress == nil {
+            if project.visibleRushes.isEmpty && project.pendingImportData == nil {
                 // L'illustration centrale EST un bouton d'import (même picker
                 // que le + de la barre).
                 Button {
@@ -612,13 +614,23 @@ struct ProjectEditorView: View {
             }
             // Bandeau compact EN HAUT : n'occulte pas la visionneuse — le
             // triage peut commencer pendant l'importation.
-            if let progress = importer.progress {
+            if let progress = importStatus.progress {
                 VStack {
                     ImportProgressBanner(
                         progress: progress,
-                        startedAt: importer.startedAt,
-                        onCancel: { importer.cancel() }
+                        startedAt: importStatus.startedAt,
+                        onCancel: cancelImport
                     )
+                    Spacer()
+                }
+            }
+            if project.pendingImportData != nil && importStatus.progress == nil {
+                VStack {
+                    HStack {
+                        Button("Reprendre l’import") { importer.resume(project, context: modelContext) }
+                        Button("Annuler", action: cancelImport)
+                    }
+                    .buttonStyle(.bordered)
                     Spacer()
                 }
             }
@@ -1215,7 +1227,7 @@ struct ProjectEditorView: View {
     /// le répéter est une intrusion.
     private func openPickerOnFirstUse() {
         guard !project.didAutoOpenPicker, !autoPickerLaunched,
-              project.rushes.isEmpty, importer.progress == nil else { return }
+              project.rushes.isEmpty, project.pendingImportData == nil else { return }
         autoPickerLaunched = true
         project.didAutoOpenPicker = true
         try? modelContext.save()
@@ -1968,7 +1980,13 @@ struct ProjectEditorView: View {
     /// navigation, la bannière réapparaît au retour dans l'éditeur.
     private func startImport(_ items: [PhotosPickerItem]) {
         pickerItems = []
-        importer.start(items: items, project: project, context: modelContext)
+        do { try importer.start(items: items, project: project, context: modelContext) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    private func cancelImport() {
+        do { try importer.cancel(project, context: modelContext) }
+        catch { errorMessage = error.localizedDescription }
     }
 
     /// Passages dont la plage cachée manque (app tuée pendant la mise en

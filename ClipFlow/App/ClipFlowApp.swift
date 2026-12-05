@@ -74,6 +74,8 @@ struct RootView: View {
     /// au lancement vit donc ici, dans la première vue.
     @Environment(\.modelContext) private var modelContext
 
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
         ProjectListView()
             .tint(Theme.accent)
@@ -86,8 +88,12 @@ struct RootView: View {
             //     mémoire, un morceau importé puis l'app fermée restait sinon
             //     bloqué sur « en attente d'analyse ».
             .task {
+                ImportController.shared.resumePending(context: modelContext)
                 MusicLibraryController.adoptProjectMusic(context: modelContext)
                 MusicLibraryController.shared.resumePending(context: modelContext)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { ImportController.shared.resumePending(context: modelContext) }
             }
     }
 }
