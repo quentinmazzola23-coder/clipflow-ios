@@ -58,12 +58,15 @@ struct ImportedRushInfo: Sendable {
 enum ImportError: Error, LocalizedError {
     case transferFailed(String)
     case noVideoTrack
+    case photosAccess
     case insufficientSpace
 
     var errorDescription: String? {
         switch self {
         case .transferFailed(let name):
             return "Transfert impossible pour « \(name) ». Si la vidéo est dans iCloud, ouvrez Photos pour la télécharger, puis réessayez."
+        case .photosAccess:
+            return "Pour reprendre, autorisez ClipFlow à lire les vidéos sélectionnées dans Réglages > Apps > ClipFlow > Photos."
         case .noVideoTrack:
             return "Aucune piste vidéo trouvée dans ce fichier."
         case .insufficientSpace:
@@ -85,6 +88,11 @@ final class PhotoImporter {
     /// Le fichier temporaire n'est publié dans Sources qu'une fois complet.
     /// Son préfixe stable permet de le retrouver après un arrêt avant la sauvegarde SwiftData.
     static func importSingle(_ entry: PendingRush, item: PhotosPickerItem?) async throws -> ImportedRushInfo {
+        try await importSingle(entry, item: item, fetchResource: copyViaPhotoKit)
+    }
+
+    static func importSingle(_ entry: PendingRush, item: PhotosPickerItem?,
+                             fetchResource: (String) async throws -> URL) async throws -> ImportedRushInfo {
         let fm = FileManager.default
         let source: URL
         if let staged = try entry.stagedSource() {
@@ -100,11 +108,7 @@ final class PhotoImporter {
                 guard let identifier = entry.assetID else {
                     throw ImportError.transferFailed("vidéo \(entry.pickOrder + 1) sans identifiant Photos")
                 }
-                if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
-                    _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-                }
-                try Task.checkCancellation()
-                temporary = try await copyViaPhotoKit(assetIdentifier: identifier)
+                temporary = try await fetchResource(identifier)
             }
             guard let file = temporary else { throw ImportError.transferFailed("vidéo \(entry.pickOrder + 1)") }
             try Task.checkCancellation()
@@ -140,8 +144,15 @@ final class PhotoImporter {
     /// `PHAssetResourceManager.writeData` écrit l'ORIGINAL sans réencodage —
     /// même garantie que le transfert par fichier du picker.
     private static func copyViaPhotoKit(assetIdentifier: String) async throws -> URL {
+        var access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if access == .notDetermined {
+            access = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        }
+        try Task.checkCancellation()
+        guard access == .authorized || access == .limited else { throw ImportError.photosAccess }
         let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil)
         guard let asset = fetch.firstObject else {
+            if access == .limited { throw ImportError.photosAccess }
             throw ImportError.transferFailed(assetIdentifier)
         }
         let resources = PHAssetResource.assetResources(for: asset)

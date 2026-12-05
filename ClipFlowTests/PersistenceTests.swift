@@ -8,6 +8,7 @@
 import Testing
 import SwiftData
 import Foundation
+import SwiftUI
 import PhotosUI
 import CoreMedia
 @testable import ClipFlow
@@ -105,7 +106,7 @@ struct PersistenceTests {
             try ModelContainer(for: ClipProject.self, Rush.self, Passage.self, MusicTrack.self, OverlayLayer.self,
                                configurations: ModelConfiguration(url: url, cloudKitDatabase: .none))
         }
-        let ids = ["first", "offline", "third"]
+        let ids = ["first", "offline", "third", "staged"]
         do {
             let container = try openStore()
             let context = container.mainContext
@@ -114,7 +115,7 @@ struct PersistenceTests {
             try context.save()
             let controller = ImportController { entry, provider in
                 #expect(provider != nil)
-                guard entry.assetID != "offline" else { throw URLError(.notConnectedToInternet) }
+                guard entry.assetID != "offline" && entry.assetID != "staged" else { throw URLError(.notConnectedToInternet) }
                 let destination = entry.destination(extension: "mov")
                 files.append(destination)
                 try FileManager.default.copyItem(at: fixture, to: destination)
@@ -126,9 +127,9 @@ struct PersistenceTests {
             await controller.waitUntilIdle(project)
             #expect(project.rushes.count == 2)
             let pending = try PendingImportBatch(project: project)
-            #expect(pending.total == 3)
-            let remaining = try #require(pending.entries.first)
-            #expect(pending.entries.count == 1 && remaining.assetID == "offline")
+            #expect(pending.total == 4)
+            let remaining = try #require(pending.entries.last)
+            #expect(pending.entries.compactMap(\.assetID) == ["offline", "staged"])
             // Copie terminée, processus tué avant la sauvegarde des métadonnées.
             let destination = remaining.destination(extension: "mov")
             files.append(destination)
@@ -138,15 +139,23 @@ struct PersistenceTests {
         let context = reopened.mainContext
         let project = try #require(context.fetch(FetchDescriptor<ClipProject>()).first)
         var retried: [String] = []
+        var downloads: [String] = []
         let controller = ImportController { entry, provider in
             #expect(provider == nil)
             retried.append(entry.assetID ?? "")
-            return try await PhotoImporter.importSingle(entry, item: provider)
+            files.append(entry.destination(extension: "mov"))
+            return try await PhotoImporter.importSingle(entry, item: provider) { id in
+                downloads.append(id)
+                let file = directory.appendingPathComponent("download.mov")
+                try FileManager.default.copyItem(at: fixture, to: file)
+                return file
+            }
         }
         controller.resumePending(context: context)
         controller.resumePending(context: context)
         await controller.waitUntilIdle(project)
-        #expect(retried == ["offline"])
+        #expect(retried == ["offline", "staged"])
+        #expect(downloads == ["offline"])
         #expect(project.pendingImportData == nil)
         #expect(project.rushes.sorted { $0.orderIndex < $1.orderIndex }.compactMap(\.assetIdentifier) == ids)
         #expect(project.rushes.allSatisfy { $0.durationValue > 0 && $0.fileSizeBytes > 0 })
