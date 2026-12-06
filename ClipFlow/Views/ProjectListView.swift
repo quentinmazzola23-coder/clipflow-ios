@@ -27,7 +27,7 @@ struct ProjectListView: View {
     private var isAnyExportRunning: Bool {
         RenderQueueController.shared.isRunningFlag
             || RenderQueueController.shared.hasPendingFlag
-            || MontageExportController.shared.isExporting
+            || MontageExportController.shared.hasCheckpoint || MontageExportController.shared.isExporting
     }
 
     var body: some View {
@@ -99,6 +99,7 @@ struct ProjectListView: View {
         // Barre d'actions BASSE : « Stockage » à gauche, « Nouveau projet » à
         // droite — les deux boutons qui occupaient les coins hauts.
         .safeAreaInset(edge: .bottom) { bottomActionBar }
+        .usageFrame()
         .navigationTitle("ClipFlow")
         .navigationDestination(for: PersistentIdentifier.self) { id in
             if let project = modelContext.model(for: id) as? ClipProject {
@@ -130,21 +131,25 @@ struct ProjectListView: View {
     private var bottomActionBar: some View {
         HStack {
             Button {
+                UsageStatistics.shared.command(.projects, .open)
                 showStorage = true
             } label: {
                 Image(systemName: "internaldrive")
             }
             .buttonStyle(GlassIconButtonStyle(tint: .secondary, diameter: 46))
+            .allowedTouches(.projects)
             .accessibilityLabel("Stockage")
 
             Spacer()
 
             Button {
+                UsageStatistics.shared.command(.projects, .create)
                 createProject()
             } label: {
                 Image(systemName: "plus")
             }
             .buttonStyle(GlassIconButtonStyle(tint: Theme.accent, diameter: 58, glyphSize: 24))
+            .allowedTouches(.projects)
             .accessibilityLabel("Nouveau projet")
         }
         .padding(.horizontal, 20)

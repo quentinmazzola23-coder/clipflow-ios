@@ -78,7 +78,8 @@ struct MontageClipsSheet: View {
                 .onDelete(perform: delete)
             }
             .listStyle(.plain)
-            .navigationTitle("Clips (\(project.orderedPassages.count))")
+            .usageFrame()
+        .navigationTitle("Clips (\(project.orderedPassages.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 // BOUTON « MODIFIER » PLUTÔT QU'UN MODE PERMANENT.
@@ -91,7 +92,7 @@ struct MontageClipsSheet: View {
                 // supporte un tap de plus.
                 ToolbarItem(placement: .navigationBarLeading) { EditButton() }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Fermer") { dismiss() }
+                    Button("Fermer") { UsageStatistics.shared.command(.clips, .close); dismiss() }.allowedTouches(.clips)
                 }
             }
             .sheet(item: $preview) { passage in

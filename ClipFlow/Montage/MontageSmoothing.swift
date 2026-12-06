@@ -32,13 +32,13 @@ import Foundation
 import AVFoundation
 
 /// De quoi rendre la version lissée d'un clip, sans dépendre de SwiftData.
-struct MontageSmoothingRequest: Sendable {
+struct MontageSmoothingRequest: Sendable, Codable {
     /// Identifiant du clip dans le plan (index dans `orderedPassages`).
     var clipID: Int
     /// Fichier de la plage cachée à lisser.
     var sourceURL: URL
     /// Plage du clip DANS ce fichier.
-    var sourceRange: CMTimeRange
+    @StoredTimeRange var sourceRange: CMTimeRange
     var finalDuration: ExactDuration
     var colorimetry: String
     /// Nom du fichier lissé à produire.

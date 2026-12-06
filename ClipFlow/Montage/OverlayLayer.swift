@@ -151,7 +151,7 @@ enum OverlayKind: String, Codable, Sendable, CaseIterable {
 /// Une incrustation résolue en temps ABSOLU, prête pour le rendu.
 /// Convertir les rangs de clips en secondes est fait une seule fois, à partir
 /// du plan de montage — les deux moteurs (aperçu, export) lisent la même.
-struct ResolvedOverlay: Sendable {
+struct ResolvedOverlay: Sendable, Codable {
     var kind: OverlayKind
     var text: String
     var imageURL: URL?
@@ -160,7 +160,7 @@ struct ResolvedOverlay: Sendable {
     var opacity: Double
     var relativeWidth: Double
     /// Plage dans le temps du MONTAGE (zéro = première image).
-    var start: CMTime
-    var duration: CMTime
+    @StoredTime var start: CMTime
+    @StoredTime var duration: CMTime
     var stackOrder: Int
 }

@@ -68,10 +68,11 @@ struct StorageView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .usageFrame()
         .navigationTitle("Stockage")
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("OK") { dismiss() }
+                Button("OK") { UsageStatistics.shared.command(.storage, .close); dismiss() }.allowedTouches(.storage)
             }
         }
         .onAppear(perform: refresh)

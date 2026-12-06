@@ -79,25 +79,48 @@ final class RenderQueueController {
     private init() {}
 
     func configure(container: ModelContainer) {
-        let firstConfiguration = (self.container == nil)
+        if self.container == nil { recover(container: container) }
+    }
+
+    private var processingID: PersistentIdentifier?
+    private var interrupted = false
+
+    func recover(container: ModelContainer) {
         self.container = container
-        // Reprise après crash : des passages peuvent rester figés en
-        // .rendering/.queued (états fantômes, spinner éternel). Au premier
-        // configure, hors file active, ils repassent en .notExported.
-        if firstConfiguration, !snapshot.isRunning, pendingPassageIDs.isEmpty {
-            let context = container.mainContext
-            let renderingRaw = ExportState.rendering.rawValue
-            let queuedRaw = ExportState.queued.rawValue
-            let descriptor = FetchDescriptor<Passage>(
-                predicate: #Predicate { $0.exportStateRaw == renderingRaw || $0.exportStateRaw == queuedRaw }
-            )
-            if let phantoms = try? context.fetch(descriptor), !phantoms.isEmpty {
-                for passage in phantoms {
-                    passage.exportState = .notExported
+        guard !workerIsAlive else { return }
+        let context = container.mainContext
+        let passages = (try? context.fetch(FetchDescriptor<Passage>())) ?? []
+        for passage in passages where passage.renderCancelRequested {
+            if let id = passage.deliveryID {
+                let delivery = ExportDelivery(id: id)
+                if delivery.hasReceipt {
+                    // A Photos transaction already started. Reconcile its receipt before clearing the output.
+                    passage.exportState = .queued
+                    continue
                 }
-                try? context.save()
+                delivery.discard()
             }
+            passage.renderCancelRequested = false
+            passage.renderOrder = nil
+            passage.renderFraction = nil
+            passage.deliveryID = nil
+            passage.exportState = .notExported
         }
+        let queue = passages.filter {
+            $0.renderOrder != nil || $0.exportState == .queued || $0.exportState == .rendering
+        }.sorted { ($0.renderOrder ?? Int.max, $0.validationIndex) < ($1.renderOrder ?? Int.max, $1.validationIndex) }
+        pendingPassageIDs = queue.map(\.persistentModelID)
+        for (index, passage) in queue.enumerated() {
+            passage.renderOrder = index
+            if passage.deliveryID == nil { passage.deliveryID = UUID() }
+            passage.exportState = .queued
+        }
+        do { try context.save() } catch { snapshot.pauseReason = error.localizedDescription; return }
+        interrupted = false
+        userPaused = UserDefaults.standard.bool(forKey: "renderQueuePaused")
+        snapshot.isPaused = userPaused
+        snapshot.totalJobs = snapshot.finishedJobs + snapshot.failedJobs + queue.count
+        startIfNeeded()
     }
 
     /// Des passages du rush donné sont-ils en cours ou en attente de rendu ?
@@ -133,21 +156,33 @@ final class RenderQueueController {
             snapshot.lastResultSummary = nil
             retryCounts.removeAll()
         }
-        for id in passageIDs where !pendingPassageIDs.contains(id) {
+        guard let context = container?.mainContext else { return }
+        let existing = (try? context.fetch(FetchDescriptor<Passage>())) ?? []
+        var order = (existing.compactMap(\.renderOrder).max() ?? -1) + 1
+        for id in passageIDs where id != processingID && !pendingPassageIDs.contains(id) {
+            guard let passage = context.model(for: id) as? Passage, !passage.isDeleted else { continue }
+            passage.renderCancelRequested = false
+            passage.renderOrder = order
+            passage.deliveryID = passage.deliveryID ?? UUID()
+            passage.exportState = .queued
+            order += 1
             pendingPassageIDs.append(id)
         }
+        do { try context.save() } catch { snapshot.pauseReason = error.localizedDescription; return }
         snapshot.totalJobs = snapshot.finishedJobs + snapshot.failedJobs
             + inFlightCount + pendingPassageIDs.count
         startIfNeeded()
     }
 
     func pause() {
+        UserDefaults.standard.set(true, forKey: "renderQueuePaused")
         userPaused = true
         snapshot.isPaused = true
         snapshot.pauseReason = "Pause demandée."
     }
 
     func resume() {
+        UserDefaults.standard.set(false, forKey: "renderQueuePaused")
         userPaused = false
         snapshot.isPaused = false
         snapshot.pauseReason = nil
@@ -160,14 +195,23 @@ final class RenderQueueController {
         // de configure() ne rattrape qu'au prochain démarrage de l'app.
         if let container {
             let context = container.mainContext
+            if let id = processingID, let passage = context.model(for: id) as? Passage {
+                passage.renderCancelRequested = true
+            }
             for id in pendingPassageIDs {
                 if let passage = context.model(for: id) as? Passage,
                    passage.exportState == .queued || passage.exportState == .rendering {
+                    if let id = passage.deliveryID { ExportDelivery(id: id).discard() }
+                    passage.deliveryID = nil
+                    passage.renderOrder = nil
                     passage.exportState = .notExported
                 }
             }
             try? context.save()
         }
+        interrupted = false
+        UserDefaults.standard.set(false, forKey: "renderQueuePaused")
+        userPaused = false
         pendingPassageIDs.removeAll()
         worker?.cancel()
         // PAS de worker = nil ici : seul le defer de runLoop() le fait, quand
@@ -228,7 +272,7 @@ final class RenderQueueController {
     private var workerIsAlive = false
 
     private func startIfNeeded() {
-        guard !workerIsAlive, !userPaused, !pendingPassageIDs.isEmpty else { return }
+        guard !BackgroundWork.shared.suspended, !interrupted, !workerIsAlive, !userPaused, !pendingPassageIDs.isEmpty else { return }
         workerIsAlive = true
         worker = Task { await runLoop() }
     }
@@ -237,6 +281,7 @@ final class RenderQueueController {
     /// sans rien traiter. Ne fait rien si un rendu tourne déjà.
     func restartIfIdle() {
         guard !workerIsAlive else { return }
+        UserDefaults.standard.set(false, forKey: "renderQueuePaused")
         userPaused = false
         snapshot.isPaused = false
         snapshot.pauseReason = nil
@@ -257,6 +302,14 @@ final class RenderQueueController {
             workerIsAlive = false
             worker = nil
             return
+        }
+        let ticket = BackgroundWork.shared.begin("Export des clips") {
+            self.interrupted = true
+            self.worker?.cancel()
+        }
+        defer {
+            BackgroundWork.shared.end(ticket)
+            if interrupted && !BackgroundWork.shared.suspended { recover(container: container) }
         }
         snapshot.isRunning = true
         isRunningFlag = true
@@ -304,7 +357,10 @@ final class RenderQueueController {
                 snapshot.pauseReason = nil
             }
 
+            if Task.isCancelled { return }
             let passageID = pendingPassageIDs.removeFirst()
+            processingID = passageID
+            defer { processingID = nil }
             // Compté « en vol » jusqu'à la fin de l'itération (succès, échec,
             // relance ou annulation) — sinon totalJobs sous-compte de 1.
             inFlightCount = 1
@@ -314,6 +370,36 @@ final class RenderQueueController {
             guard let passage = context.model(for: passageID) as? Passage,
                   let project = passage.project else {
                 snapshot.failedJobs += 1
+                continue
+            }
+            let delivery = ExportDelivery(id: passage.deliveryID ?? UUID())
+            passage.deliveryID = delivery.id
+            defer {
+                if passage.exportState != .queued && passage.exportState != .rendering {
+                    passage.renderOrder = nil
+                    passage.renderFraction = nil
+                    passage.renderCancelRequested = false
+                    if passage.exportState != .failed {
+                        passage.deliveryID = nil
+                        do { try context.save(); delivery.discard() }
+                        catch { snapshot.pauseReason = error.localizedDescription }
+                    } else { try? context.save() }
+                }
+            }
+            if let file = try? delivery.staged() {
+                do {
+                    let identifier = try await delivery.publish(album: project.albumPerProject ? project.name : nil)
+                    passage.exportedAssetIdentifier = identifier
+                    passage.exportedFilename = file.lastPathComponent
+                    passage.exportState = .exported
+                    passage.lastExportError = nil
+                    project.nextExportNumber += 1
+                    snapshot.finishedJobs += 1
+                } catch {
+                    passage.lastExportError = error.localizedDescription
+                    passage.exportState = .failed
+                    snapshot.failedJobs += 1
+                }
                 continue
             }
             // REJETÉ ENTRE-TEMPS : on ne l'exporte pas.
@@ -355,7 +441,7 @@ final class RenderQueueController {
                     rhythmicPlacements[projectID] = byPassage
                 }
                 if Task.isCancelled {
-                    passage.exportState = .notExported
+                    passage.exportState = interrupted ? .queued : .notExported
                     try? context.save()
                     return
                 }
@@ -430,7 +516,7 @@ final class RenderQueueController {
 
             passage.exportState = .rendering
             snapshot.currentPassageName = filename
-            snapshot.currentProgress = 0
+            snapshot.currentProgress = passage.renderFraction ?? 0
             snapshot.currentClipNumber = snapshot.finishedJobs + snapshot.failedJobs + 1
             updateActivityThrottled(force: true)
             try? context.save() // état persistant AVANT le rendu
@@ -438,20 +524,15 @@ final class RenderQueueController {
             // Tâche de fond système : si l'écran se verrouille pendant le
             // rendu, iOS accorde ~30 s — assez pour TERMINER le clip en cours
             // (pas pour enchaîner ; le reste reprend à la réouverture).
-            var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ClipFlow.Render") {
-                UIApplication.shared.endBackgroundTask(backgroundTask)
-                backgroundTask = .invalid
-            }
-            defer {
-                if backgroundTask != .invalid {
-                    UIApplication.shared.endBackgroundTask(backgroundTask)
-                }
-            }
-
             do {
                 var result = try await VideoRenderPipeline.render(job: job) { progress in
                     Task { @MainActor in
+                        BackgroundWork.shared.update(ticket, progress)
+                        guard self.processingID == passageID else { return }
+                        if progress - (passage.renderFraction ?? 0) >= 0.1 {
+                            passage.renderFraction = progress
+                            try? context.save()
+                        }
                         RenderQueueController.shared.snapshot.currentProgress = progress
                         RenderQueueController.shared.updateActivityThrottled()
                     }
@@ -523,10 +604,8 @@ final class RenderQueueController {
                 }
                 try Task.checkCancellation()
                 // Album par projet (réglage global) : sinon album commun.
-                let assetID = try await PhotoExportService.saveToPhotos(
-                    fileURL: exportURL,
-                    projectName: project.albumPerProject ? project.name : nil
-                )
+                try delivery.stage(exportURL)
+                let assetID = try await delivery.publish(album: project.albumPerProject ? project.name : nil)
 
                 passage.exportState = .exported
                 passage.exportedFilename = filename
@@ -608,6 +687,12 @@ final class RenderQueueController {
                     result.engineName, corrected, result.processingSeconds
                 )
             } catch is CancellationError {
+                if interrupted {
+                    passage.exportState = .queued
+                    pendingPassageIDs.insert(passageID, at: 0)
+                    try? context.save()
+                    return
+                }
                 // Annulation via « Tout annuler » : la file est vidée, personne
                 // ne re-référencera ce passage — .queued serait un fantôme
                 // (horloge éternelle). Cohérent avec le nettoyage de configure().

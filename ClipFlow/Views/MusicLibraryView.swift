@@ -98,6 +98,7 @@ struct MusicLibraryView: View {
             // Reprend une analyse laissée en plan (app fermée pendant l'import).
             library.resumePending(context: modelContext)
         }
+        .usageFrame()
         .navigationTitle("Bibliothèque")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -106,15 +107,17 @@ struct MusicLibraryView: View {
                     .accessibilityLabel("Fermer")
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button { sortByBPM.toggle() } label: {
+                Button { UsageStatistics.shared.command(.library, .sort); sortByBPM.toggle() } label: {
                     Image(systemName: sortByBPM ? "metronome.fill" : "clock")
                 }
+                .allowedTouches(.library)
                 .accessibilityLabel(sortByBPM ? "Trier par date d'import" : "Trier par BPM")
                 .disabled(tracks.count < 2)
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button { showImporter = true } label: { Image(systemName: "plus") }
-                    .accessibilityLabel("Importer des morceaux")
+                Button { UsageStatistics.shared.command(.library, .importMedia); showImporter = true } label: { Image(systemName: "plus") }
+                    .allowedTouches(.library)
+                .accessibilityLabel("Importer des morceaux")
             }
         }
         // IMPORT EN LOT : on vide un dossier de téléchargements d'un coup,

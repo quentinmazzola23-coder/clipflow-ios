@@ -145,12 +145,14 @@ struct OverlayEditorView: View {
                 .padding(.bottom, 10)
             }
         }
+        .usageFrame()
         .navigationTitle("Incrustations")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                Button { dismiss() } label: { Image(systemName: "chevron.down") }
-                    .accessibilityLabel("Fermer")
+                Button { UsageStatistics.shared.command(.overlays, .close); dismiss() } label: { Image(systemName: "chevron.down") }
+                    .allowedTouches(.overlays)
+                .accessibilityLabel("Fermer")
             }
         }
         .onChange(of: photoItem) { _, item in
@@ -366,20 +368,36 @@ struct OverlayEditorView: View {
 
     private var actionRow: some View {
         HStack(spacing: 12) {
-            PhotosPicker(selection: $photoItem, matching: .images) {
-                Image(systemName: "photo")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 46, height: 46)
-                    .glassEffect(.regular.interactive(), in: Circle())
-                    .contentShape(Circle())
+            if project.pendingOverlay != nil {
+                Menu {
+                    Button("Reprendre l’import") {
+                        Task {
+                            do { selectedLayer = try await OverlayImport.shared.run(project: project, item: nil, context: modelContext) }
+                            catch { message = error.localizedDescription }
+                        }
+                    }
+                    Button("Annuler l’import", role: .destructive) {
+                        do { try OverlayImport.shared.cancel(project, context: modelContext) }
+                        catch { message = error.localizedDescription }
+                    }
+                } label: { Image(systemName: "photo.badge.clock") }
+                .accessibilityLabel("Import d’image en attente")
+            } else {
+                PhotosPicker(selection: $photoItem, matching: .images, photoLibrary: .shared()) {
+                    Image(systemName: "photo")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 46, height: 46)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                        .contentShape(Circle())
+                }
+                .disabled(!shapeIsKnown)
+                // `PhotosPicker` ne se grise pas tout seul : sans cela le bouton
+                // paraissait actif et ne répondait pas, ce qui se lit comme une
+                // panne.
+                .opacity(shapeIsKnown ? 1 : 0.35)
+                .accessibilityLabel("Ajouter une image")
             }
-            .disabled(!shapeIsKnown)
-            // `PhotosPicker` ne se grise pas tout seul : sans cela le bouton
-            // paraissait actif et ne répondait pas, ce qui se lit comme une
-            // panne.
-            .opacity(shapeIsKnown ? 1 : 0.35)
-            .accessibilityLabel("Ajouter une image")
 
             Button {
                 // Un texte SÉLECTIONNÉ se retouche ; sinon on en crée un. Le
@@ -531,37 +549,8 @@ struct OverlayEditorView: View {
                 + "réessayez dans un instant."
             return
         }
-        guard let data = try? await item.loadTransferable(type: Data.self),
-              let image = UIImage(data: data) else {
-            message = "Cette image n'a pas pu être lue. Choisissez une photo ou un PNG."
-            return
-        }
         do {
-            let filename = try OverlayStore.saveImage(image)
-            let layer = OverlayLayer()
-            layer.kind = .image
-            layer.imageFilename = filename
-            layer.relativeWidth = 0.22
-            layer.anchorIndex = 8 // bas droite : la place d'un filigrane
-            // RAPPORT MÉMORISÉ sur le calque : toute la géométrie se calcule
-            // ensuite sans rouvrir le fichier, y compris depuis l'écran de
-            // montage quand il faut recoller les ancrages.
-            layer.imageAspect = Double(image.size.height / max(image.size.width, 1))
-            // Cache amorcé AVANT tout calcul : la vue doit dessiner la bonne
-            // taille dès son premier passage.
-            imageCache[filename] = image
-            // Position DÉDUITE de l'ancrage, jamais écrite en dur : une
-            // constante 0,86 contredisait la règle du même ancrage, si bien
-            // que le logo naissait déjà coupé en bas d'un montage large et
-            // sautait au premier effleurement du curseur de taille.
-            applyAnchorAtCreation(layer)
-            layer.stackOrder = (layers.map(\.stackOrder).max() ?? -1) + 1
-            // insert AVANT le rattachement : relier un objet non suivi à un
-            // projet suivi laisse SwiftData réconcilier après coup.
-            modelContext.insert(layer)
-            layer.project = project
-            try? modelContext.save()
-            selectedLayer = layer
+            selectedLayer = try await OverlayImport.shared.add(item, ratio: Double(backdropRatio), project: project, context: modelContext)
         } catch {
             message = error.localizedDescription
         }

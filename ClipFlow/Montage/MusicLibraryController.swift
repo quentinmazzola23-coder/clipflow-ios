@@ -52,30 +52,30 @@ final class MusicLibraryController {
     func importTracks(from urls: [URL], context: ModelContext) -> (added: Int, failures: [String]) {
         var added = 0
         var failures: [String] = []
-
         for url in urls {
             do {
-                let filename = try MusicStore.importMusic(from: url)
-                let track = MusicTrack()
-                track.title = url.deletingPathExtension().lastPathComponent
-                track.filename = filename
-                track.fileSizeBytes = Int64(
-                    (try? MusicStore.url(forMusicFilename: filename)
-                        .resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-                )
-                context.insert(track)
-                // Enregistré IMMÉDIATEMENT : l'objet doit être persistant
-                // avant d'entrer dans la file.
-                try? context.save()
+                _ = try enqueueFile(url, project: nil, context: context)
                 added += 1
-                queue.append(track)
-            } catch {
-                failures.append("\(url.lastPathComponent) : \(error.localizedDescription)")
-            }
+            } catch { failures.append(error.localizedDescription) }
         }
         remainingCount = queue.count
         startWorkerIfNeeded(context: context)
         return (added, failures)
+    }
+
+    private func enqueueFile(_ url: URL, project: ClipProject?, context: ModelContext) throws -> MusicTrack {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        let track = MusicTrack()
+        track.title = url.deletingPathExtension().lastPathComponent
+        track.filename = UUID().uuidString + "." + (url.pathExtension.isEmpty ? "m4a" : url.pathExtension)
+        track.importBookmark = bookmark
+        context.insert(track)
+        project?.pendingMusicFilename = track.filename
+        try context.save()
+        queue.append(track)
+        return track
     }
 
     /// Relance l'analyse d'un morceau qui avait échoué.
@@ -96,10 +96,10 @@ final class MusicLibraryController {
     func resumePending(context: ModelContext) {
         let descriptor = FetchDescriptor<MusicTrack>()
         let pending = ((try? context.fetch(descriptor)) ?? []).filter {
-            !$0.isAnalyzed && $0.analysisError == nil && !queue.contains($0)
+            !$0.isAnalyzed && $0.analysisError == nil && $0 !== analyzing && !queue.contains($0)
         }
-        guard !pending.isEmpty else { return }
-        queue.append(contentsOf: pending)
+        guard !pending.isEmpty else { startWorkerIfNeeded(context: context); return }
+        queue.append(contentsOf: pending.sorted { $0.importedAt < $1.importedAt })
         remainingCount = queue.count
         startWorkerIfNeeded(context: context)
     }
@@ -108,34 +108,19 @@ final class MusicLibraryController {
     /// musique depuis l'écran Montage). Analysé sur place, pas via la file :
     /// sinon le morceau était décodé deux fois en parallèle, une fois par le
     /// contrôleur et une fois par l'écran.
-    func importAndAnalyze(url: URL, context: ModelContext) async throws -> MusicTrack {
-        let filename = try MusicStore.importMusic(from: url)
-        let track = MusicTrack()
-        track.title = url.deletingPathExtension().lastPathComponent
-        track.filename = filename
-        track.fileSizeBytes = Int64(
-            (try? MusicStore.url(forMusicFilename: filename)
-                .resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        )
-        context.insert(track)
-        try? context.save()
-
-        analyzing = track
-        analyzingTitle = track.title
-        remainingCount = queue.count + 1
-        defer {
-            analyzing = nil
-            analyzingTitle = nil
-            remainingCount = queue.count
+    func importAndAnalyze(url: URL, project: ClipProject, context: ModelContext) async throws -> MusicTrack {
+        let track = try enqueueFile(url, project: project, context: context)
+        startWorkerIfNeeded(context: context)
+        while track.modelContext != nil && !track.isAnalyzed && track.analysisError == nil {
+            try await Task.sleep(for: .milliseconds(200))
         }
-        await analyze(track, context: context)
         return track
     }
 
     // MARK: - Analyse
 
     private func startWorkerIfNeeded(context: ModelContext) {
-        guard worker == nil, !queue.isEmpty else { return }
+        guard !BackgroundWork.shared.suspended, worker == nil, !queue.isEmpty else { return }
         worker = Task { [weak self] in
             await self?.runQueue(context: context)
         }
@@ -145,9 +130,14 @@ final class MusicLibraryController {
         defer {
             worker = nil
             analyzingTitle = nil
-            remainingCount = 0
+            remainingCount = queue.count
+            if Task.isCancelled && !BackgroundWork.shared.suspended { resumePending(context: context) }
         }
-        while !queue.isEmpty {
+        let total = max(1, queue.count)
+        let ticket = BackgroundWork.shared.begin("Préparation des musiques") { self.worker?.cancel() }
+        defer { BackgroundWork.shared.end(ticket) }
+        while !queue.isEmpty && !Task.isCancelled {
+            BackgroundWork.shared.update(ticket, 1 - Double(queue.count) / Double(total))
             let track = queue.removeFirst()
             remainingCount = queue.count + 1
             // Supprimé entre-temps : ne pas ressusciter une entité morte.
@@ -163,13 +153,32 @@ final class MusicLibraryController {
         let url = track.url
         let filename = track.filename
         do {
+            if let bookmark = track.importBookmark {
+                let coordinator = NSFileCoordinator()
+                let copy = Task.detached(priority: .utility) {
+                    var stale = false
+                    let source = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+                    return try MusicStore.importMusic(from: source, filename: filename, coordinator: coordinator)
+                }
+                _ = try await withTaskCancellationHandler { try await copy.value } onCancel: {
+                    copy.cancel()
+                    coordinator.cancel()
+                }
+                guard track.modelContext != nil && !track.isDeleted else { MusicStore.deleteMusic(filename: filename); return }
+                track.importBookmark = nil
+                track.fileSizeBytes = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                try context.save()
+            }
+            try Task.checkCancellation()
             // Décodage + FFT hors acteur principal : plusieurs secondes de
             // calcul, l'interface doit rester vivante pendant ce temps.
-            let map = try await Task.detached(priority: .utility) { () -> BeatMap? in
+            let decode = Task.detached(priority: .utility) { () -> BeatMap? in
                 let decoded = try await MusicDecoder.monoSamples(of: url)
                 return BeatAnalyzer.analyze(samples: decoded.samples,
                                             sampleRate: decoded.sampleRate)
-            }.value
+            }
+            let map = try await withTaskCancellationHandler { try await decode.value } onCancel: { decode.cancel() }
+            try Task.checkCancellation()
             // Le morceau a pu être supprimé PENDANT le décodage : écrire
             // sur une entité détruite fait planter SwiftData, ou pire la
             // ressuscite alors que son fichier n'existe plus.
@@ -186,7 +195,14 @@ final class MusicLibraryController {
             track.durationSeconds = map.duration
             track.isAnalyzed = true
             track.analysisError = nil
-            try? context.save()
+            let projects = try context.fetch(FetchDescriptor<ClipProject>())
+            for project in projects where project.pendingMusicFilename == filename {
+                project.musicFilename = filename
+                project.musicTitle = track.title
+                project.montageStartCentiseconds = nil
+                project.pendingMusicFilename = nil
+            }
+            try context.save()
         } catch is CancellationError {
             // Abandon volontaire : le morceau reste à analyser.
         } catch {
@@ -206,10 +222,7 @@ final class MusicLibraryController {
         // Analyse EN COURS sur ce morceau : l'arrêter avant de détruire
         // l'entité, sinon la suite du décodage écrit dans le vide.
         if analyzing === track {
-            worker?.cancel()
-            worker = nil
             analyzing = nil
-            analyzingTitle = nil
         }
         remainingCount = queue.count
 

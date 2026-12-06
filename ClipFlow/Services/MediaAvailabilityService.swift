@@ -26,7 +26,7 @@ enum MediaAvailabilityService {
         if RenderQueueController.shared.isBusy() {
             return "Export de clips en cours — cette action supprimerait des fichiers en cours de lecture. Réessayez une fois la file terminée."
         }
-        if MontageExportController.shared.isExporting {
+        if MontageExportController.shared.hasCheckpoint || MontageExportController.shared.isExporting {
             let name = MontageExportController.shared.projectName.map { " (\($0))" } ?? ""
             return "Export du montage en cours\(name) — cette action supprimerait des fichiers en cours de lecture. Réessayez une fois l'export terminé."
         }

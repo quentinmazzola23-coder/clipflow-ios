@@ -158,7 +158,7 @@ enum ClipDurationEditor {
     }
 
     private static func requireIdle() throws {
-        guard !RenderQueueController.shared.isBusy(), !MontageExportController.shared.isExporting else {
+        guard !RenderQueueController.shared.isBusy(), !MontageExportController.shared.hasCheckpoint, !MontageExportController.shared.isExporting else {
             throw EditError(message: "Un export utilise actuellement les clips. Attendez sa fin avant de modifier une durée.")
         }
     }

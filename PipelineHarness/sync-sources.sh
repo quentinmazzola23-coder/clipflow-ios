@@ -21,6 +21,7 @@ SOURCES=(
   "ClipFlow/Montage/BeatAnalyzer.swift"
   "ClipFlow/Montage/MontagePlanner.swift"
   "ClipFlow/Core/TimeMath.swift"
+  "ClipFlow/Core/TimeCoding.swift"
   "ClipFlow/Montage/CropGeometry.swift"
   "ClipFlow/Montage/MontageOutputFormat.swift"
   "ClipFlow/Montage/ClipReframer.swift"

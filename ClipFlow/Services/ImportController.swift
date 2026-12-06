@@ -10,6 +10,7 @@ struct PendingRush: Codable, Identifiable {
     let assetID: String?
     let pickOrder: Int
     let timelineOrder: Int
+    var lastFraction: Double?
 
     func destination(extension ext: String) -> URL {
         StorageManager.sourcesDirectory.appendingPathComponent(id.uuidString)
@@ -98,7 +99,7 @@ final class ImportController {
 
     func resume(_ project: ClipProject, context: ModelContext) {
         let key = project.persistentModelID
-        guard project.pendingImportData != nil, tasks[key] == nil else { return }
+        guard !BackgroundWork.shared.suspended, project.pendingImportData != nil, tasks[key] == nil else { return }
         statuses[key, default: Status()].startedAt = .now
         tasks[key] = Task { await run(project, key: key, context: context) }
     }
@@ -123,6 +124,20 @@ final class ImportController {
     }
 
     private func run(_ project: ClipProject, key: PersistentIdentifier, context: ModelContext) async {
+        guard !Task.isCancelled else { return }
+        var interrupted = false
+        let ticket = BackgroundWork.shared.begin("Import des rushs") {
+            interrupted = true
+            self.tasks[key]?.cancel()
+        }
+        defer {
+            BackgroundWork.shared.end(ticket)
+            if interrupted {
+                tasks.removeValue(forKey: key)
+                statuses[key, default: Status()].progress = nil
+                if !BackgroundWork.shared.suspended { resume(project, context: context) }
+            }
+        }
         var attempted = Set<UUID>()
         var errors: [String] = []
         do {
@@ -130,18 +145,37 @@ final class ImportController {
                 let batch = try PendingImportBatch(project: project)
                 guard let entry = batch.entries.first(where: { !attempted.contains($0.id) }) else { break }
                 attempted.insert(entry.id)
+                BackgroundWork.shared.update(ticket, Double(batch.total - batch.entries.count) / Double(max(1, batch.total)))
                 statuses[key, default: Status()].progress = ImportProgress(
                     completed: batch.total - batch.entries.count, total: batch.total,
-                    currentName: "vidéo \(entry.pickOrder + 1)", errors: errors)
+                    currentName: "vidéo \(entry.pickOrder + 1)", errors: errors, currentFraction: entry.lastFraction ?? 0)
                 let info: ImportedRushInfo
                 do {
-                    info = try await load(entry, providers[entry.id])
+                    let report: @Sendable (Double) -> Void = { value in
+                        Task { @MainActor in
+                            guard value.isFinite, project.modelContext != nil, !project.isDeleted, let state = self.statuses[key]?.progress,
+                                  state.currentName == "vidéo \(entry.pickOrder + 1)",
+                                  var current = try? PendingImportBatch(project: project),
+                                  let i = current.entries.firstIndex(where: { $0.id == entry.id }) else { return }
+                            let fraction = min(1, max(0, value))
+                            self.statuses[key]?.progress?.currentFraction = fraction
+                            BackgroundWork.shared.update(ticket, (Double(state.completed) + fraction) / Double(max(1, state.total)))
+                            if fraction - (current.entries[i].lastFraction ?? 0) >= 0.1 {
+                                current.entries[i].lastFraction = fraction
+                                try? current.store(in: project)
+                                try? context.save()
+                            }
+                        }
+                    }
+                    info = try await PhotoImporter.$reportFraction.withValue(report) {
+                        try await load(entry, providers[entry.id])
+                    }
                 } catch {
-                    if Task.isCancelled { entry.discardStagedSource(); return }
+                    if Task.isCancelled { if !interrupted { entry.discardStagedSource() }; return }
                     errors.append("Vidéo \(entry.pickOrder + 1) : \(error.localizedDescription)")
                     continue
                 }
-                if Task.isCancelled { entry.discardStagedSource(); return }
+                if Task.isCancelled { if !interrupted { entry.discardStagedSource() }; return }
                 // D'autres sélections peuvent avoir été ajoutées pendant le téléchargement.
                 var current = try PendingImportBatch(project: project)
                 current.entries.removeAll { $0.id == entry.id }

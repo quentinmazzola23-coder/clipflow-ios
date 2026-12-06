@@ -67,9 +67,9 @@ struct RenderQueueView: View {
                     }
                     HStack {
                         if snapshot.isPaused {
-                            Button("Reprendre") { queue.resume() }
+                            Button("Reprendre") { UsageStatistics.shared.command(.exports, .resume); queue.resume() }.allowedTouches(.exports)
                         } else {
-                            Button("Pause") { queue.pause() }
+                            Button("Pause") { UsageStatistics.shared.command(.exports, .pause); queue.pause() }.allowedTouches(.exports)
                         }
                         Spacer()
                         Button("Tout annuler", role: .destructive) { queue.cancelAll() }
@@ -136,6 +136,7 @@ struct RenderQueueView: View {
                 }
             }
         }
+        .usageFrame()
         .navigationTitle("Exports")
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {

@@ -64,7 +64,8 @@ struct ReviewView: View {
                         isCurrent: passage.persistentModelID == currentPassageID
                     )
                     .contentShape(Rectangle())
-                    .onTapGesture { playOne(passage) }
+                    .onTapGesture { UsageStatistics.shared.command(.review, .play); playOne(passage) }
+                    .allowedTouches(.review)
                     .swipeActions(edge: .leading) {
                         Button {
                             stopPlayAll()
@@ -91,6 +92,7 @@ struct ReviewView: View {
         } message: {
             Text(blockedMessage ?? "")
         }
+        .usageFrame()
         .navigationTitle("Relecture")
         .sheet(item: $durationPassage) { passage in
             ClipDurationSheet(passage: passage) {}

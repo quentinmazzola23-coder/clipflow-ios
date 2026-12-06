@@ -93,7 +93,8 @@ enum PhotoExportService {
     /// temporaire après confirmation. Retourne l'identifiant local de l'asset.
     /// `projectName` absent → album générique « ClipFlow ».
     @discardableResult
-    static func saveToPhotos(fileURL: URL, projectName: String? = nil) async throws -> String? {
+    static func saveToPhotos(fileURL: URL, projectName: String? = nil,
+                             record: ((String) throws -> Void)? = nil, onRejected: (() -> Void)? = nil) async throws -> String? {
         try await ensureAuthorization()
         // ACCÈS LIMITÉ : PhotoKit interdit alors de créer ou de retrouver un
         // album, mais autorise l'ajout d'un asset. Sans ce cas, chaque clip
@@ -105,20 +106,27 @@ enum PhotoExportService {
         let title = projectName.map { albumTitle(forProjectNamed: $0) } ?? albumPrefix
         let album = limitedAccess ? nil : try await ensureAlbum(titled: title)
 
+        try Task.checkCancellation()
         var assetIdentifier: String?
+        var receiptError: Error?
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 let request = PHAssetCreationRequest.forAsset()
                 let options = PHAssetResourceCreationOptions()
                 // Ne PAS déplacer le fichier : suppression manuelle après confirmation.
                 options.shouldMoveFile = false
-                request.addResource(with: .video, fileURL: fileURL, options: options)
+
                 // L'identifiant est relevé AVANT toute question d'album : en
                 // accès limité il n'y a pas d'album, et le laisser dans la
                 // condition faisait rendre nil alors que la vidéo était bien
                 // créée — la trace PhotoKit du passage était perdue.
                 let placeholder = request.placeholderForCreatedAsset
                 assetIdentifier = placeholder?.localIdentifier
+                if let record {
+                    guard let identifier = assetIdentifier else { return }
+                    do { try record(identifier) } catch { receiptError = error; return }
+                }
+                request.addResource(with: .video, fileURL: fileURL, options: options)
                 if let album, let placeholder,
                    let albumRequest = PHAssetCollectionChangeRequest(for: album) {
                     albumRequest.addAssets([placeholder] as NSArray)
@@ -126,11 +134,13 @@ enum PhotoExportService {
                 }
             }
         } catch {
+            onRejected?()
             throw PhotoExportError.saveFailed(error.localizedDescription)
         }
 
+        if let receiptError { throw receiptError }
         // Confirmation obtenue — suppression du fichier temporaire.
-        try? FileManager.default.removeItem(at: fileURL)
+        if record == nil { try? FileManager.default.removeItem(at: fileURL) }
         return assetIdentifier
     }
 }

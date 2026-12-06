@@ -65,6 +65,78 @@ final class MontageExportController {
         case cancelled
     }
 
+    struct Recipe: Codable {
+        var id = UUID()
+        let plan: MontagePlan
+        let sources: [Int: URL]
+        let crops: [Int: CGPoint]
+        let clips: [PersistentIdentifier]
+        let music: URL
+        let overlays: [ResolvedOverlay]
+        let format: MontageOutputFormat
+        let crop: Bool
+        let color: String
+        let upscale: Bool
+        let size: CGSize
+        let smoothing: [MontageSmoothingRequest]
+        let output: String
+        let album: String?
+        let project: String
+        var smoothed: [Int: String] = [:]
+        var fraction: Double = 0
+        var cancellationRequested: Bool?
+
+        static var url: URL { StorageManager.applicationSupportDirectory.appendingPathComponent("montage-in-progress.json") }
+        func save() throws { try JSONEncoder().encode(self).write(to: Self.url, options: .atomic) }
+        static func currentURL(_ url: URL) -> URL {
+            let marker = "/Application Support/ClipFlow/"
+            guard let range = url.path.range(of: marker, options: .backwards) else { return url }
+            return StorageManager.applicationSupportDirectory.appendingPathComponent(String(url.path[range.upperBound...]))
+        }
+    }
+
+    private(set) var hasCheckpoint = FileManager.default.fileExists(atPath: Recipe.url.path)
+    private var recipe: Recipe?
+    private var interrupted = false
+    private var ticket: UUID?
+    private func report(_ value: Double) {
+        progress = value
+        if let ticket { BackgroundWork.shared.update(ticket, value) }
+        if let previous = recipe?.fraction, value - previous >= 0.05 {
+            recipe?.fraction = value
+            try? recipe?.save()
+        }
+    }
+    func restore(context: ModelContext) {
+        guard !isExporting, FileManager.default.fileExists(atPath: Recipe.url.path) else { return }
+        do {
+            let saved = try JSONDecoder().decode(Recipe.self, from: Data(contentsOf: Recipe.url))
+            if saved.cancellationRequested == true && !ExportDelivery(id: saved.id).hasReceipt {
+                cancel()
+                return
+            }
+            let overlays = saved.overlays.map { value in
+                var overlay = value
+                overlay.imageURL = overlay.imageURL.map(Recipe.currentURL)
+                return overlay
+            }
+            let smoothing = saved.smoothing.map { value in
+                var item = value
+                item.sourceURL = Recipe.currentURL(item.sourceURL)
+                return item
+            }
+            let clips = saved.clips.filter { id in
+                guard let p = context.model(for: id) as? Passage else { return false }
+                return !p.isDeleted && p.exportState != .exported
+            }
+            start(plan: saved.plan, sources: saved.sources.mapValues(Recipe.currentURL), crops: saved.crops,
+                  clipsAfterwards: clips, musicURL: Recipe.currentURL(saved.music), overlays: overlays,
+                  outputFormat: saved.format, cropToFill: saved.crop, colorimetry: saved.color, upscale: saved.upscale,
+                  sourceOriented: saved.size, smoothing: smoothing, outputFilename: saved.output,
+                  albumName: saved.album, projectName: saved.project, restoring: saved)
+        } catch { lastOutcome = .failed(error.localizedDescription); lastOutcomeToken = UUID() }
+    }
+
     private var task: Task<Void, Never>?
 
     /// Part de la barre de progression revenant au lissage des clips a cadence
@@ -93,10 +165,29 @@ final class MontageExportController {
                onSmoothed: (([Int: String]) -> Void)? = nil,
                outputFilename: String,
                albumName: String?,
-               projectName: String) {
+               projectName: String, restoring: Recipe? = nil) {
         guard !isExporting else { return }
+        let saved = restoring ?? Recipe(plan: plan, sources: sources, crops: crops, clips: clipsAfterwards,
+            music: musicURL, overlays: overlays, format: outputFormat, crop: cropToFill, color: colorimetry,
+            upscale: upscale, size: sourceOriented, smoothing: smoothing, output: outputFilename,
+            album: albumName, project: projectName)
+        if restoring == nil && FileManager.default.fileExists(atPath: Recipe.url.path) {
+            lastOutcome = .failed("Un montage attend sa reprise. Reprenez-le ou annulez-le avant un nouvel export.")
+            lastOutcomeProject = projectName; lastOutcomeToken = UUID()
+            return
+        }
+        do { try saved.save() }
+        catch { lastOutcome = .failed(error.localizedDescription); lastOutcomeProject = projectName; lastOutcomeToken = UUID(); return }
+        hasCheckpoint = true
+        recipe = saved
+        let delivery = ExportDelivery(id: saved.id)
+        interrupted = false
+        ticket = BackgroundWork.shared.begin("Export du montage") {
+            self.interrupted = true
+            self.task?.cancel()
+        }
         isExporting = true
-        progress = 0
+        progress = saved.fraction
         lastOutcome = nil
         self.projectName = projectName
 
@@ -112,73 +203,76 @@ final class MontageExportController {
                 //
                 // Un clip qui n'a pas pu être lissé garde simplement sa plage
                 // d'origine : l'export continue.
-                var sources = sources
-                var plan = plan
-                if !smoothing.isEmpty {
-                    let produced = await MontageSmoothing.prepare(smoothing) { value in
-                        Task { @MainActor in self?.progress = value * Self.smoothingShare }
-                    }
-                    var accepted: [Int: String] = [:]
-                    for (clipID, filename) in produced {
-                        let url = StorageManager.url(forCachedRangeRelativePath: filename)
-                        let asset = AVURLAsset(url: url)
-                        defer { withExtendedLifetime(asset) {} }
-                        guard let request = smoothing.first(where: { $0.clipID == clipID }),
-                              let tracks = try? await asset.loadTracks(withMediaType: .video),
-                              let track = tracks.first,
-                              let videoRange = try? await track.load(.timeRange),
-                              let rebased = MontagePlanner.rebasingSource(in: plan, clipID: clipID,
-                                  originalWindow: request.sourceRange,
-                                  replacementVideoRange: videoRange) else {
-                            // A failed/short cache must never replace a source
-                            // that still covers the requested clip.
-                            try? FileManager.default.removeItem(at: url)
-                            continue
+                if try delivery.staged() == nil {
+                    var sources = sources
+                    var plan = plan
+                    if !smoothing.isEmpty {
+                        var reused = (self?.recipe?.smoothed ?? [:]).filter { FileManager.default.fileExists(atPath: StorageManager.url(forCachedRangeRelativePath: $0.value).path) }
+                        let needed = smoothing.filter { reused[$0.clipID] == nil }
+                        let produced = await MontageSmoothing.prepare(needed) { value in
+                            Task { @MainActor in self?.report(value * Self.smoothingShare) }
                         }
-                        plan = rebased
-                        sources[clipID] = url
-                        accepted[clipID] = filename
+                        var accepted: [Int: String] = [:]
+                        reused.merge(produced) { _, fresh in fresh }
+                        for (clipID, filename) in reused {
+                            let url = StorageManager.url(forCachedRangeRelativePath: filename)
+                            let asset = AVURLAsset(url: url)
+                            defer { withExtendedLifetime(asset) {} }
+                            guard let request = smoothing.first(where: { $0.clipID == clipID }),
+                                  let tracks = try? await asset.loadTracks(withMediaType: .video),
+                                  let track = tracks.first,
+                                  let videoRange = try? await track.load(.timeRange),
+                                  let rebased = MontagePlanner.rebasingSource(in: plan, clipID: clipID,
+                                      originalWindow: request.sourceRange,
+                                      replacementVideoRange: videoRange) else {
+                                // A failed/short cache must never replace a source
+                                // that still covers the requested clip.
+                                try? FileManager.default.removeItem(at: url)
+                                continue
+                            }
+                            plan = rebased
+                            sources[clipID] = url
+                            accepted[clipID] = filename
+                        }
+                        // Mémorisation APRÈS coup, sur l'acteur principal : rendu
+                        // une fois, réutilisé à tous les exports suivants.
+                        if !accepted.isEmpty {
+                            self?.recipe?.smoothed = accepted
+                            try self?.recipe?.save()
+                            onSmoothed?(accepted)
+                        }
                     }
-                    // Mémorisation APRÈS coup, sur l'acteur principal : rendu
-                    // une fois, réutilisé à tous les exports suivants.
-                    if !accepted.isEmpty { onSmoothed?(accepted) }
-                }
 
-                let factor = outputFormat.upscaleFactor(sourceOriented: sourceOriented,
-                                                        cropToFill: cropToFill)
-                let renderAtNativeSize = upscale && sourceOriented != .zero
-                    && colorimetry == "sdr"
-                    && factor >= MontageUpscaler.minimumUsefulFactor
+                    let factor = outputFormat.upscaleFactor(sourceOriented: sourceOriented,
+                                                            cropToFill: cropToFill)
+                    let renderAtNativeSize = upscale && sourceOriented != .zero
+                        && colorimetry == "sdr"
+                        && factor >= MontageUpscaler.minimumUsefulFactor
 
-                let montage = try await MontageComposer.build(
-                    plan: plan, sources: sources, crops: crops, musicURL: musicURL,
-                    outputFormat: outputFormat, cropToFill: cropToFill,
-                    renderAtNativeSize: renderAtNativeSize
-                )
-                let composeBase = smoothing.isEmpty ? 0 : Self.smoothingShare
-                let fileURL = try await MontageComposer.export(
-                    montage, outputFilename: outputFilename, overlays: overlays
-                ) { value in
-                    Task { @MainActor in
-                        self?.progress = composeBase + value * (1 - composeBase)
+                    let montage = try await MontageComposer.build(
+                        plan: plan, sources: sources, crops: crops, musicURL: musicURL,
+                        outputFormat: outputFormat, cropToFill: cropToFill,
+                        renderAtNativeSize: renderAtNativeSize
+                    )
+                    let composeBase = smoothing.isEmpty ? 0 : Self.smoothingShare
+                    let fileURL = try await MontageComposer.export(
+                        montage, outputFilename: outputFilename, overlays: overlays
+                    ) { value in
+                        Task { @MainActor in
+                            self?.report(composeBase + value * (1 - composeBase))
+                        }
                     }
+                    defer { try? FileManager.default.removeItem(at: fileURL) }
+                    try Task.checkCancellation()
+                    try delivery.stage(fileURL)
                 }
-                defer { try? FileManager.default.removeItem(at: fileURL) }
                 try Task.checkCancellation()
-                _ = try await PhotoExportService.saveToPhotos(fileURL: fileURL,
-                                                             projectName: albumName)
-                // ANNULATION RESPECTÉE JUSQU'AU BOUT. L'écriture dans Photos
-                // dure des dizaines de secondes sur un montage long, barre à
-                // 100 % : c'est précisément là qu'on croit à un blocage et
-                // qu'on touche la croix. Sans ce point de contrôle, l'export
-                // s'annonçait « enregistré » et lançait quand même toute la
-                // file de clips, que rien n'arrêtait ensuite.
-                try Task.checkCancellation()
+                _ = try await delivery.publish(album: albumName)
                 // CLIPS ENFILÉS APRÈS, jamais pendant : deux rendus 4K
                 // simultanés se disputeraient l'encodeur et l'appareil
                 // chaufferait pour rien. La file démarre d'elle-même et
                 // survit à la fermeture de l'écran, comme cet export.
-                if !clipsAfterwards.isEmpty {
+                if self?.recipe?.cancellationRequested != true && !clipsAfterwards.isEmpty {
                     RenderQueueController.shared.enqueue(passageIDs: clipsAfterwards)
                 }
                 self?.finish(.saved)
@@ -192,7 +286,17 @@ final class MontageExportController {
 
     /// Annule l'export en cours (fermeture de l'écran, suppression du projet).
     func cancel() {
-        guard isExporting else { return }
+        interrupted = false
+        if !isExporting {
+            if let data = try? Data(contentsOf: Recipe.url), let pending = try? JSONDecoder().decode(Recipe.self, from: data) {
+                ExportDelivery(id: pending.id).discard()
+            }
+            try? FileManager.default.removeItem(at: Recipe.url)
+            hasCheckpoint = FileManager.default.fileExists(atPath: Recipe.url.path)
+            return
+        }
+        recipe?.cancellationRequested = true
+        try? recipe?.save()
         task?.cancel()
     }
 
@@ -203,12 +307,23 @@ final class MontageExportController {
     }
 
     private func finish(_ outcome: Outcome) {
+        if let ticket { BackgroundWork.shared.end(ticket); self.ticket = nil }
+        if !interrupted {
+            switch outcome {
+            case .saved, .cancelled:
+                try? FileManager.default.removeItem(at: Recipe.url)
+                if let recipe { ExportDelivery(id: recipe.id).discard() }
+            case .failed: break
+            }
+        }
+        hasCheckpoint = FileManager.default.fileExists(atPath: Recipe.url.path)
         isExporting = false
         progress = 0
         lastOutcomeProject = projectName
         projectName = nil
-        lastOutcome = outcome
+        lastOutcome = interrupted ? nil : outcome
         lastOutcomeToken = UUID()
         task = nil
+        if interrupted && !BackgroundWork.shared.suspended { BackgroundWork.shared.restore() }
     }
 }

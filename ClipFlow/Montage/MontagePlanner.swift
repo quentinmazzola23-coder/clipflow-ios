@@ -33,28 +33,28 @@ struct MontageClipCandidate: Sendable, Equatable {
 }
 
 /// Un clip posé sur un créneau.
-struct MontagePlacement: Sendable, Equatable {
+struct MontagePlacement: Sendable, Equatable, Codable {
     var clipID: Int
     var slotIndex: Int
     /// Plage à prélever dans le fichier du clip (temps source).
-    var sourceRange: CMTimeRange
+    @StoredTimeRange var sourceRange: CMTimeRange
     /// Position et durée dans le MONTAGE (temps composition, zéro = début).
-    var timelineStart: CMTime
-    var timelineDuration: CMTime
+    @StoredTime var timelineStart: CMTime
+    @StoredTime var timelineDuration: CMTime
     var section: BeatSection
 }
 
 /// Résultat complet du placement — y compris ce qui n'a PAS pu être placé,
 /// parce qu'un montage qui tait ses trous ment sur son contenu.
-struct MontagePlan: Sendable, Equatable {
+struct MontagePlan: Sendable, Equatable, Codable {
     var placements: [MontagePlacement]
     /// Identifiants des clips écartés : leur fichier ne couvre pas la durée
     /// du créneau depuis leur point d'entrée.
     var skippedClipIDs: [Int]
     /// Durée totale du montage (fin du dernier créneau rempli).
-    var totalDuration: CMTime
+    @StoredTime var totalDuration: CMTime
     /// Début de la fenêtre dans la musique (pour caler la piste audio).
-    var musicStart: CMTime
+    @StoredTime var musicStart: CMTime
 }
 
 enum MontagePlanner {

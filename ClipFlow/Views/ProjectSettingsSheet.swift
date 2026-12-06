@@ -42,6 +42,7 @@ struct ProjectSettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                if devStatsEnabled { UsagePanel() }
                 Section("Durée des clips") {
                     Picker("Durée finale", selection: durationModeBinding) {
                         ForEach(ExactDuration.presets, id: \.centiseconds) { preset in
@@ -59,6 +60,7 @@ struct ProjectSettingsSheet: View {
                         Text("Jusqu'à la fin du rush").tag(DurationMode.toRushEnd)
                     }
                     .pickerStyle(.inline)
+                    .allowedTouches(.settings)
 
                     Button("Durée personnalisée…") {
                         // Refermer D'ABORD : iOS ne présente pas une feuille
@@ -79,6 +81,7 @@ struct ProjectSettingsSheet: View {
                         }
                     }
                     .pickerStyle(.inline)
+                    .allowedTouches(.settings)
 
                     Toggle("Recadrer plutôt que ceinturer", isOn: Binding(
                         get: { project.cropToFillOutput },
@@ -150,6 +153,7 @@ struct ProjectSettingsSheet: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .usageFrame()
             .navigationTitle("Réglages")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -172,6 +176,7 @@ struct ProjectSettingsSheet: View {
                     : .fixed(project.finalDurationCentiseconds)
             },
             set: { mode in
+                UsageStatistics.shared.command(.settings, .duration)
                 switch mode {
                 case .toRushEnd:
                     project.durationToRushEnd = true

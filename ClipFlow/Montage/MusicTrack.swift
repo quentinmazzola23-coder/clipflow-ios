@@ -34,6 +34,7 @@ final class MusicTrack {
     /// Nom du fichier dans Application Support/Music (UUID + extension).
     var filename: String = ""
     /// Date d'import : la liste montre les derniers arrivés en premier.
+    var importBookmark: Data?
     var importedAt: Date = Date.now
     /// Dernier usage : un morceau qui sert souvent remonte.
     var lastUsedAt: Date?

@@ -166,7 +166,7 @@ struct ProjectEditorView: View {
     /// les priverait mutuellement — leçon déjà payée sur le banc d'essai.
     private func analyzeCurrentRush() {
         guard let rush = currentRush,
-              let path = rush.localSourceRelativePath else {
+              rush.localSourceRelativePath != nil else {
             // Aucune tâche ne naîtra : rien ne consommerait une pose laissée
             // armée, qui repartirait plus tard sur un tout autre rush.
             pendingPeakPlacementKey = nil
@@ -179,7 +179,6 @@ struct ProjectEditorView: View {
             return
         }
 
-        let url = StorageManager.url(forSourceRelativePath: path)
         let spacing = sourceDuration(for: rush).seconds
         analyzingRushKey = key
         analysisTask = Task {
@@ -197,13 +196,9 @@ struct ProjectEditorView: View {
                 }
             }
             do {
-                let samples = try await Task.detached(priority: .userInitiated) {
-                    try await MotionAnalyzer.samples(for: url)
-                }.value
-                let peaks = MotionAnalyzer.peaks(from: samples, minimumSpacing: spacing)
+                let peaks = try await MediaPreparation.shared.peaks(rush, spacing: spacing, context: modelContext)
                 guard !Task.isCancelled else { return }
                 motionPeaks[key] = peaks
-                MotionPeakStore.save(peaks, key: key, spacing: spacing)
                 if peaks.isEmpty {
                     // Rien à poser non plus : la reprise n'aurait rien à faire,
                     // et relancerait une analyse en boucle.
@@ -222,7 +217,7 @@ struct ProjectEditorView: View {
     /// Efface les repères du projet (mémoire ET cache disque).
     private func clearMotionPeaks() {
         for rush in project.orderedRushes {
-            MotionPeakStore.clear(key: motionKey(for: rush))
+            MediaPreparation.shared.clearMotion(rush)
         }
         motionPeaks.removeAll()
     }
@@ -360,6 +355,7 @@ struct ProjectEditorView: View {
                     onSelectionDrag: handleSelectionDrag,
                     onSelectionDragEnded: persistAfterMove
                 )
+                .allowedTouches(.editor)
                 .frame(height: isLandscape ? 100 : 120)
                 .overlay(alignment: .leading) {
                     // Coupe-son de la prévisualisation, sur le bord gauche.
@@ -390,10 +386,12 @@ struct ProjectEditorView: View {
                             .padding(.trailing, 8)
                     }
                 }
+                Spacer(minLength: 0)
                 controlBar(isLandscape: isLandscape)
             }
             .animation(.snappy(duration: 0.22), value: undo.pending?.id)
         }
+        .usageFrame()
         .navigationTitle(project.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
@@ -498,6 +496,7 @@ struct ProjectEditorView: View {
                 // longs, puis chaque tap échouait sur « rush trop court ».
                 speed: speed(for: currentRush)
             ) { duration in
+                UsageStatistics.shared.command(.editor, .duration)
                 // Choisir une durée exacte, c'est choisir une durée FIXE :
                 // le mode « fin du rush » ne peut pas rester actif à côté.
                 project.durationToRushEnd = false
@@ -510,7 +509,7 @@ struct ProjectEditorView: View {
         .photosPicker(
             isPresented: $showPicker,
             selection: $pickerItems,
-            selectionBehavior: .default,     // sélection rapide par glissement
+            selectionBehavior: .ordered,
             matching: .videos,
             preferredItemEncoding: .current,
             photoLibrary: .shared()
@@ -785,12 +784,12 @@ struct ProjectEditorView: View {
     @ViewBuilder
     private var transportButtons: some View {
         // Navigation manuelle entre rushes (aucun passage automatique).
-        Button { goToRush(offset: -1) } label: { Image(systemName: "chevron.backward.2") }
+        Button { UsageStatistics.shared.command(.editor, .previous); goToRush(offset: -1) } label: { Image(systemName: "chevron.backward.2") }
             .buttonStyle(GlassIconButtonStyle(diameter: 40))
             .accessibilityLabel("Rush précédent")
             .disabled((currentRushIndex ?? 0) <= 0)
             .keyboardShortcut(.leftArrow, modifiers: [.command])
-        Button { goToRush(offset: 1) } label: { Image(systemName: "chevron.forward.2") }
+        Button { UsageStatistics.shared.command(.editor, .next); goToRush(offset: 1) } label: { Image(systemName: "chevron.forward.2") }
             .buttonStyle(GlassIconButtonStyle(diameter: 40))
             .accessibilityLabel("Rush suivant")
             .disabled(currentRushIndex.map { $0 >= project.visibleRushes.count - 1 } ?? true)
@@ -803,12 +802,13 @@ struct ProjectEditorView: View {
             .keyboardShortcut(.rightArrow, modifiers: [.command, .shift])
 
         // Image par image sur la sélection.
-        Button { nudgeSelection(frames: -1) } label: { Image(systemName: "backward.frame") }
+        Button { UsageStatistics.shared.command(.editor, .frame); nudgeSelection(frames: -1) } label: { Image(systemName: "backward.frame") }
             .buttonStyle(GlassIconButtonStyle(diameter: 40))
             .accessibilityLabel("Image précédente")
             .keyboardShortcut(.leftArrow, modifiers: [])
             .disabled(selectionRange == nil)
         Button {
+            UsageStatistics.shared.command(.editor, .play)
             playback.isPlaying ? playback.pause() : playback.play()
         } label: {
             Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
@@ -816,20 +816,21 @@ struct ProjectEditorView: View {
         .buttonStyle(GlassIconButtonStyle(tint: Theme.accent, diameter: 44))
         .accessibilityLabel(playback.isPlaying ? "Pause" : "Lecture")
         .keyboardShortcut(.space, modifiers: [])
-        Button { nudgeSelection(frames: 1) } label: { Image(systemName: "forward.frame") }
+        Button { UsageStatistics.shared.command(.editor, .frame); nudgeSelection(frames: 1) } label: { Image(systemName: "forward.frame") }
             .buttonStyle(GlassIconButtonStyle(diameter: 40))
             .accessibilityLabel("Image suivante")
             .keyboardShortcut(.rightArrow, modifiers: [])
             .disabled(selectionRange == nil)
 
         // Boucle de la sélection courante.
-        Button { playSelectionLoop() } label: { Image(systemName: "repeat") }
+        Button { UsageStatistics.shared.command(.editor, .loop); playSelectionLoop() } label: { Image(systemName: "repeat") }
             .buttonStyle(GlassIconButtonStyle(diameter: 40))
             .accessibilityLabel("Lire la sélection en boucle")
             .disabled(selectionRange == nil)
 
         // Bascule prévisualisation ralentie 0,5× (n'affecte pas l'export).
         Button {
+            UsageStatistics.shared.command(.editor, .slow)
             slowPreview.toggle()
             playback.slowPreview = slowPreview
             playback.refreshRate()
@@ -867,12 +868,39 @@ struct ProjectEditorView: View {
         }
 
         Button(editingPassageID != nil ? "Mettre à jour" : "Valider") {
+            UsageStatistics.shared.command(.editor, .validate)
             validateSelection()
         }
         .buttonStyle(.glassProminent)
         .tint(Theme.accent)
         .disabled(selectionRange == nil)
+        .allowedTouches(.editor)
         .keyboardShortcut(.return, modifiers: [])
+    }
+
+    private var durationMenu: some View {
+        Menu {
+            ForEach(ExactDuration.presets, id: \.centiseconds) { preset in
+                Button(preset.label) {
+                    project.durationToRushEnd = false
+                    project.finalDurationCentiseconds = preset.centiseconds
+                    UsageStatistics.shared.command(.editor, .duration)
+                    touch()
+                }
+            }
+            Button("Jusqu’à la fin du rush") {
+                project.durationToRushEnd = true
+                UsageStatistics.shared.command(.editor, .duration)
+                touch()
+            }
+            Button("Durée personnalisée…") { showCustomDuration = true }
+        } label: {
+            Label(project.durationToRushEnd ? "Fin" : durationLabel, systemImage: "timer")
+                .font(.subheadline.monospacedDigit()).fixedSize()
+        }
+        .buttonStyle(.glass)
+        .accessibilityLabel("Durée du clip : \(durationLabel)")
+        .allowedTouches(.editor)
     }
 
     private var exportProgressChip: some View {
@@ -882,22 +910,28 @@ struct ProjectEditorView: View {
     private func controlBar(isLandscape: Bool) -> some View {
         Group {
             if isLandscape {
-                HStack(spacing: 10) {
-                    transportButtons
-                    exportProgressChip
-                    actionButtons
+                ScrollView(.horizontal) {
+                    HStack(spacing: 10) {
+                        durationMenu
+                        transportButtons
+                        exportProgressChip
+                        actionButtons
+                    }
                 }
+                .scrollIndicators(.hidden)
             } else {
                 VStack(spacing: 10) {
                     // Cibles réparties sur toute la largeur.
                     HStack(spacing: 0) {
-                        Group { transportButtons }
+                        Group { transportButtons }.allowedTouches(.editor)
                             .frame(maxWidth: .infinity)
                     }
-                    HStack(spacing: 12) {
+                    HStack {
+                        durationMenu
+                        Spacer()
                         exportProgressChip
-                        actionButtons
                     }
+                    HStack(spacing: 8) { actionButtons }
                 }
             }
         }
@@ -1772,35 +1806,7 @@ struct ProjectEditorView: View {
     /// d'être déclaré utilisable.
     @discardableResult
     private func cacheSourceRange(for passage: Passage, rush: Rush) async -> Bool {
-        guard let sourcePath = rush.localSourceRelativePath else { return false }
-        let sourceURL = StorageManager.url(forSourceRelativePath: sourcePath)
-        let margin = MediaAvailabilityService.cacheMargin(for: rush)
-        let start = CMTimeMaximum(.zero, CMTimeSubtract(passage.start, margin))
-        let end = CMTimeMinimum(rush.duration, CMTimeAdd(passage.sourceRange.end, margin))
-        let filename = "range-\(UUID().uuidString).mov"
-        let destination = StorageManager.url(forCachedRangeRelativePath: filename)
-
-        guard let actualStart = await Self.remuxRange(
-            source: sourceURL, destination: destination,
-            start: start, end: end
-        ) else {
-            try? FileManager.default.removeItem(at: destination)
-            return false
-        }
-        // Sanité : le premier échantillon écrit doit précéder (ou égaler) le
-        // début de la sélection — sinon la plage ne couvre pas le passage.
-        guard CMTimeCompare(actualStart, passage.start) <= 0 else {
-            try? FileManager.default.removeItem(at: destination)
-            return false
-        }
-        StorageManager.excludeFromBackup(destination)
-        // Le start du passage reste en temps RUSH ; le décalage mémorisé est
-        // le zéro RÉEL du fichier caché (rebasage exact à l'export).
-        passage.cachedRangeRelativePath = filename
-        passage.cachedRangeOffsetValue = actualStart.value
-        passage.cachedRangeOffsetTimescale = actualStart.timescale
-        try? modelContext.save()
-        return true
+        await MediaPreparation.shared.range(passage, rush: rush, context: modelContext)
     }
 
     /// Découpe passthrough manuelle : AVAssetReader (échantillons compressés)
@@ -2049,7 +2055,7 @@ private struct ImportProgressBanner: View {
 
     private var fraction: Double {
         guard progress.total > 0 else { return 0 }
-        return Double(progress.completed) / Double(progress.total)
+        return (Double(progress.completed) + progress.currentFraction) / Double(progress.total)
     }
 
     /// Estimation à partir de la moyenne par élément déjà importé.

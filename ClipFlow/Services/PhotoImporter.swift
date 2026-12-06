@@ -81,9 +81,11 @@ struct ImportProgress: Sendable {
     var total: Int
     var currentName: String
     var errors: [String]
+    var currentFraction: Double = 0
 }
 
 final class PhotoImporter {
+    @TaskLocal static var reportFraction: (@Sendable (Double) -> Void)?
 
     /// Le fichier temporaire n'est publié dans Sources qu'une fois complet.
     /// Son préfixe stable permet de le retrouver après un arrêt avant la sauvegarde SwiftData.
@@ -99,7 +101,12 @@ final class PhotoImporter {
             source = staged
         } else {
             var temporary: URL?
-            if let item {
+            let access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            if let item, let identifier = entry.assetID, access == .authorized || access == .limited {
+                do { temporary = try await fetchResource(identifier) }
+                catch is CancellationError { throw CancellationError() }
+                catch { temporary = try? await item.loadTransferable(type: VideoFileTransfer.self)?.url }
+            } else if let item {
                 temporary = try? await item.loadTransferable(type: VideoFileTransfer.self)?.url
             }
             defer { if let temporary { try? fm.removeItem(at: temporary) } }
@@ -171,18 +178,10 @@ final class PhotoImporter {
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true   // télécharge depuis iCloud si besoin
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            PHAssetResourceManager.default().writeData(
-                for: resource, toFile: destination, options: options
-            ) { error in
-                if let error {
-                    try? FileManager.default.removeItem(at: destination)
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
-            }
-        }
+        let report = reportFraction
+        options.progressHandler = { value in report?(value) }
+        do { try await PhotoResourceTransfer().write(resource, to: destination, options: options) }
+        catch { try? FileManager.default.removeItem(at: destination); throw error }
         StorageManager.excludeFromBackup(destination)
         return destination
     }

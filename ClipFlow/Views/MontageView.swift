@@ -155,6 +155,7 @@ struct MontageView: View {
         VStack(spacing: 0) {
             content
         }
+        .usageFrame()
         .navigationTitle("Montage")
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(
@@ -815,15 +816,18 @@ struct MontageView: View {
             // matière : on voyait bien qu'un plan tombait mal, sans pouvoir
             // dire lequel ni le retirer sans ressortir vers le dérushage.
             Button {
+                UsageStatistics.shared.command(.montage, .grid)
                 showClips = true
             } label: {
                 Image(systemName: "square.grid.3x3")
             }
             .buttonStyle(GlassIconButtonStyle(tint: .secondary, diameter: 46))
-            .accessibilityLabel("Clips du montage (\(project.orderedPassages.count))")
+            .allowedTouches(.montage)
+                .accessibilityLabel("Clips du montage (\(project.orderedPassages.count))")
             .disabled(isExporting || project.orderedPassages.isEmpty)
 
             Button {
+                UsageStatistics.shared.command(.montage, .preview)
                 togglePreview()
             } label: {
                 // La construction prend plusieurs secondes sans rien montrer :
@@ -836,7 +840,8 @@ struct MontageView: View {
                 }
             }
             .buttonStyle(GlassIconButtonStyle(diameter: 52))
-            .accessibilityLabel(isBuildingPreview
+            .allowedTouches(.montage)
+                .accessibilityLabel(isBuildingPreview
                                 ? "Préparation de l'aperçu"
                                 : (isPreviewing ? "Pause" : "Aperçu"))
             .disabled(isExporting || isBuildingPreview || isRebuilding
@@ -859,8 +864,14 @@ struct MontageView: View {
                 }
                 .buttonStyle(GlassIconButtonStyle(tint: .secondary, diameter: 40))
                 .accessibilityLabel("Annuler l'export")
+            } else if MontageExportController.shared.hasCheckpoint {
+                Menu("Export en attente") {
+                    Button("Reprendre") { MontageExportController.shared.restore(context: modelContext) }
+                    Button("Abandonner l’export", role: .destructive) { MontageExportController.shared.cancel() }
+                }
             } else {
                 Button {
+                    UsageStatistics.shared.command(.montage, .export)
                     exportMontage()
                 } label: {
                     Label("Exporter", systemImage: "square.and.arrow.up")
@@ -870,6 +881,7 @@ struct MontageView: View {
                 .tint(Theme.accent)
                 // GRISÉ PENDANT LA RECONSTRUCTION : le plan affiché n'est pas
                 // encore celui qui partirait.
+                .allowedTouches(.montage)
                 .disabled(isRebuilding || (plan?.placements.isEmpty ?? true))
             }
         }
@@ -883,6 +895,7 @@ struct MontageView: View {
         HStack(spacing: 6) {
             ForEach(CutDensity.allCases, id: \.rawValue) { candidate in
                 Button {
+                    UsageStatistics.shared.command(.montage, .density)
                     setDensity(candidate)
                 } label: {
                     VStack(spacing: 1) {
@@ -901,6 +914,7 @@ struct MontageView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .allowedTouches(.montage)
                 .accessibilityLabel("Coupe toutes les \(densityLabel(candidate)) millisecondes")
             }
         }
@@ -1003,6 +1017,7 @@ struct MontageView: View {
         }
         // Le fichier appartient à la BIBLIOTHÈQUE, pas au projet : on ne
         // supprime PAS l'ancien morceau, d'autres projets s'en servent.
+        project.pendingMusicFilename = nil
         project.musicFilename = track.filename
         project.musicTitle = track.title
         project.montageStartCentiseconds = nil
@@ -1028,7 +1043,7 @@ struct MontageView: View {
                 // rend le morceau. Passer par la file l'aurait fait décoder
                 // une deuxième fois en parallèle, ici et là-bas.
                 let track = try await MusicLibraryController.shared
-                    .importAndAnalyze(url: url, context: modelContext)
+                    .importAndAnalyze(url: url, project: project, context: modelContext)
                 guard !Task.isCancelled else { return }
                 guard track.isAnalyzed else {
                     stage = .needsMusic
@@ -1036,7 +1051,8 @@ struct MontageView: View {
                         ?? "Ce morceau n'a pas pu être analysé. Il reste dans la bibliothèque : vous pouvez le relancer depuis la liste."
                     return
                 }
-                project.musicFilename = track.filename
+                project.pendingMusicFilename = nil
+        project.musicFilename = track.filename
                 project.musicTitle = track.title
                 project.montageStartCentiseconds = nil
                 try? modelContext.save()

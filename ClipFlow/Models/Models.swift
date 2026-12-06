@@ -66,6 +66,8 @@ final class ClipProject {
 
     /// File d’import de ce projet, enregistrée avant tout transfert Photos.
     var pendingImportData: Data?
+    var pendingMusicFilename: String?
+    var pendingOverlay: Data?
 
     /// Derniere position de la tete de lecture, en centiemes de seconde de
     /// temps GLOBAL de timeline. -1 = jamais posee.
@@ -307,6 +309,7 @@ final class ClipProject {
 
 @Model
 final class Rush {
+    var pendingMotionSpacing: Double?
 
     /// Suppression EN ATTENTE : l'objet et ses fichiers existent encore, mais
     /// l'app fait comme s'ils n'existaient plus.
@@ -416,6 +419,11 @@ final class Rush {
 
 @Model
 final class Passage {
+    var needsRangePreparation: Bool = false
+    var renderOrder: Int?
+    var renderFraction: Double?
+    var renderCancelRequested: Bool = false
+    var deliveryID: UUID?
     /// Ordre de validation — détermine l'ordre de relecture et la numérotation.
     /// Suppression EN ATTENTE — voir `Rush.isPendingDeletion`.
     var isPendingDeletion: Bool = false

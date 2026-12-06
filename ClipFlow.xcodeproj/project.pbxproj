@@ -367,6 +367,7 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
+				INFOPLIST_FILE = ClipFlowSupport/Info.plist;
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "ClipFlow enregistre les passages ralentis export\U00e9s dans votre phototh\U00e8que.";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "ClipFlow lit les rushs sélectionnés pour reprendre leur import depuis Photos et iCloud, et enregistre vos clips exportés.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -395,6 +396,7 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
+				INFOPLIST_FILE = ClipFlowSupport/Info.plist;
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "ClipFlow enregistre les passages ralentis export\U00e9s dans votre phototh\U00e8que.";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "ClipFlow lit les rushs sélectionnés pour reprendre leur import depuis Photos et iCloud, et enregistre vos clips exportés.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;

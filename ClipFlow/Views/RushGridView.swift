@@ -22,15 +22,17 @@ struct RushGridView: View {
             LazyVGrid(columns: columns, spacing: 8) {
                 ForEach(Array(project.orderedRushes.enumerated()), id: \.element.persistentModelID) { index, rush in
                     Button {
+                        UsageStatistics.shared.command(.rushes, .select)
                         onSelect(index)
                     } label: {
                         RushGridCell(rush: rush, index: index)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).allowedTouches(.rushes)
                 }
             }
             .padding(10)
         }
+        .usageFrame()
         .navigationTitle("Rushes (\(project.visibleRushes.count))")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

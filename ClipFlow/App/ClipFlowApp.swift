@@ -37,6 +37,7 @@ struct ClipFlowApp: App {
         // Rendus orphelins (crash entre rendu et enregistrement Photos) :
         // purge au lancement — aucune file ne tourne encore à cet instant.
         StorageManager.clearExports()
+        BackgroundWork.shared.register(container)
 
         // Images d'incrustation devenues orphelines : ramassées ici, quand
         // rien n'est en cours. Poser un préréglage ne détruit délibérément
@@ -88,12 +89,12 @@ struct RootView: View {
             //     mémoire, un morceau importé puis l'app fermée restait sinon
             //     bloqué sur « en attente d'analyse ».
             .task {
-                ImportController.shared.resumePending(context: modelContext)
                 MusicLibraryController.adoptProjectMusic(context: modelContext)
-                MusicLibraryController.shared.resumePending(context: modelContext)
+                BackgroundWork.shared.restore()
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { ImportController.shared.resumePending(context: modelContext) }
+                if phase == .active { BackgroundWork.shared.restore() }
+                if phase == .background { UsageStatistics.shared.save(); BackgroundWork.shared.scheduleRestore() }
             }
     }
 }
